@@ -99,7 +99,7 @@ jobs:
           VALIDATE_SCRIPT: ${{ inputs.validate_script }}
         run: |
           set -euo pipefail
-          [[ "$VALIDATE_SCRIPT" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$VALIDATE_SCRIPT" != *".."* ]] && [[ "$VALIDATE_SCRIPT" != /* ]] || { echo "::error::Invalid validate_script path" >&2; exit 1; }
+          if ! [[ "$VALIDATE_SCRIPT" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$VALIDATE_SCRIPT" == *".."* ]] || [[ "$VALIDATE_SCRIPT" == /* ]]; then echo "::error::Invalid validate_script path" >&2; exit 1; fi
           node --test -- "$VALIDATE_SCRIPT"
 
   notify:
@@ -216,7 +216,7 @@ jobs:
           SYNC_SCRIPT: ${{ inputs.sync_script }}
         run: |
           set -euo pipefail
-          [[ "$SYNC_SCRIPT" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$SYNC_SCRIPT" != *".."* ]] && [[ "$SYNC_SCRIPT" != /* ]] || { echo "::error::Invalid sync_script path" >&2; exit 1; }
+          if ! [[ "$SYNC_SCRIPT" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$SYNC_SCRIPT" == *".."* ]] || [[ "$SYNC_SCRIPT" == /* ]]; then echo "::error::Invalid sync_script path" >&2; exit 1; fi
           node -- "$SYNC_SCRIPT"
 
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
