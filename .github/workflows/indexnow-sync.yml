@@ -1,0 +1,212 @@
+name: IndexNow sync
+
+on:
+  workflow_call:
+    inputs:
+      site:
+        description: "Site identifier passed to INDEXNOW_SITE and used for concurrency/cache keys"
+        required: true
+        type: string
+      health_url:
+        description: "Live HTTPS health endpoint URL (e.g. https://fixou.fr/api/health)"
+        required: false
+        default: ""
+        type: string
+      health_sha_field:
+        description: "JSON field in health_url response containing the live release SHA"
+        required: false
+        default: "release"
+        type: string
+      wait_for_sha:
+        description: "Optional 40-char commit SHA to wait for on health_url before submitting URLs"
+        required: false
+        default: ""
+        type: string
+      wait_timeout_seconds:
+        description: "Maximum seconds to wait for health_url to serve wait_for_sha"
+        required: false
+        default: 420
+        type: number
+      poll_interval_seconds:
+        description: "Polling interval in seconds while waiting for health_url"
+        required: false
+        default: 15
+        type: number
+      fail_on_wait_timeout:
+        description: "Fail the job instead of skipping submission when health wait times out"
+        required: false
+        default: false
+        type: boolean
+      sync_script:
+        description: "Repository-relative path to the IndexNow sync script"
+        required: false
+        default: "scripts/indexnow-sync.mjs"
+        type: string
+      validate_script:
+        description: "Repository-relative path to the IndexNow validation test script"
+        required: false
+        default: "scripts/indexnow-sync-checks.mjs"
+        type: string
+      run_validate:
+        description: "Run the validation job"
+        required: false
+        default: false
+        type: boolean
+      run_notify:
+        description: "Run the notification job"
+        required: false
+        default: true
+        type: boolean
+      node_version:
+        description: "Node.js version"
+        required: false
+        default: "24.22.3"
+        type: string
+      cache_prefix:
+        description: "Cache key prefix for IndexNow state"
+        required: false
+        default: "indexnow-v1"
+        type: string
+      state_path:
+        description: "Directory holding IndexNow state"
+        required: false
+        default: ".indexnow-state"
+        type: string
+      runs_on:
+        description: "Runner label"
+        required: false
+        default: "ubuntu-24.04"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: validate
+    if: ${{ inputs.run_validate }}
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ inputs.node_version }}
+      - name: Run IndexNow validation tests
+        env:
+          VALIDATE_SCRIPT: ${{ inputs.validate_script }}
+        run: |
+          set -euo pipefail
+          [[ "$VALIDATE_SCRIPT" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$VALIDATE_SCRIPT" != *".."* ]] || { echo "::error::Invalid validate_script path" >&2; exit 1; }
+          node --test -- "$VALIDATE_SCRIPT"
+
+  notify:
+    name: notify
+    if: ${{ inputs.run_notify }}
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 15
+    concurrency:
+      group: indexnow-${{ inputs.site }}
+      cancel-in-progress: false
+    steps:
+      - name: Wait for live health endpoint to serve target SHA
+        id: wait_health
+        env:
+          HEALTH_URL: ${{ inputs.health_url }}
+          HEALTH_SHA_FIELD: ${{ inputs.health_sha_field }}
+          WAIT_FOR_SHA: ${{ inputs.wait_for_sha }}
+          WAIT_TIMEOUT_SECONDS: ${{ inputs.wait_timeout_seconds }}
+          POLL_INTERVAL_SECONDS: ${{ inputs.poll_interval_seconds }}
+          FAIL_ON_WAIT_TIMEOUT: ${{ inputs.fail_on_wait_timeout }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$WAIT_FOR_SHA" ] || [ -z "$HEALTH_URL" ]; then
+            echo "No target SHA or health URL configured; proceeding directly to IndexNow sync"
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! [[ "$HEALTH_URL" =~ ^https://[^[:space:]]+$ ]]; then
+            echo "::error::health_url must be an HTTPS URL" >&2
+            exit 1
+          fi
+          if ! [[ "$WAIT_FOR_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::wait_for_sha must be a 40-character commit SHA" >&2
+            exit 1
+          fi
+          if ! [[ "$WAIT_TIMEOUT_SECONDS" =~ ^[0-9]+$ ]] || [ "$WAIT_TIMEOUT_SECONDS" -le 0 ]; then
+            echo "::error::wait_timeout_seconds must be a positive integer" >&2
+            exit 1
+          fi
+          if ! [[ "$POLL_INTERVAL_SECONDS" =~ ^[0-9]+$ ]] || [ "$POLL_INTERVAL_SECONDS" -le 0 ]; then
+            echo "::error::poll_interval_seconds must be a positive integer" >&2
+            exit 1
+          fi
+
+          deadline=$((SECONDS + WAIT_TIMEOUT_SECONDS))
+          last_sha="unknown"
+          while true; do
+            body="$(curl -fsS --max-time 15 -H "Cache-Control: no-cache" "$HEALTH_URL" 2>/dev/null)" || body=""
+            live_sha=""
+            if [ -n "$body" ]; then
+              live_sha="$(printf "%s" "$body" | jq -r --arg field "$HEALTH_SHA_FIELD" '.[$field] // .release // .sha // .commit // empty' 2>/dev/null)" || live_sha=""
+            fi
+            if [ -n "$live_sha" ]; then
+              last_sha="$live_sha"
+            fi
+            if [ "$live_sha" = "$WAIT_FOR_SHA" ]; then
+              echo "Live health endpoint $HEALTH_URL is serving target SHA $WAIT_FOR_SHA"
+              echo "ready=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              break
+            fi
+            echo "Waiting for $HEALTH_URL to serve $WAIT_FOR_SHA (currently: $last_sha)..."
+            sleep "$POLL_INTERVAL_SECONDS"
+          done
+
+          msg="Timed out after ${WAIT_TIMEOUT_SECONDS}s waiting for $HEALTH_URL to serve $WAIT_FOR_SHA (last seen: $last_sha)"
+          if [ "$FAIL_ON_WAIT_TIMEOUT" = "true" ]; then
+            echo "::error::$msg" >&2
+            exit 1
+          fi
+          echo "::warning::$msg; skipping IndexNow submission so the next scheduled run retries"
+          echo "ready=false" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.wait_health.outputs.ready != 'false'
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: steps.wait_health.outputs.ready != 'false'
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: steps.wait_health.outputs.ready != 'false'
+        with:
+          path: ${{ inputs.state_path }}
+          key: ${{ inputs.cache_prefix }}-${{ inputs.site }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ inputs.cache_prefix }}-${{ inputs.site }}-
+
+      - name: Submit changed public URLs from the stable live release
+        id: submit
+        if: steps.wait_health.outputs.ready != 'false'
+        env:
+          INDEXNOW_SITE: ${{ inputs.site }}
+          SYNC_SCRIPT: ${{ inputs.sync_script }}
+        run: |
+          set -euo pipefail
+          [[ "$SYNC_SCRIPT" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$SYNC_SCRIPT" != *".."* ]] || { echo "::error::Invalid sync_script path" >&2; exit 1; }
+          node -- "$SYNC_SCRIPT"
+
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: steps.wait_health.outputs.ready != 'false' && steps.submit.outputs.accepted == 'true'
+        with:
+          path: ${{ inputs.state_path }}
+          key: ${{ inputs.cache_prefix }}-${{ inputs.site }}-${{ github.run_id }}-${{ github.run_attempt }}

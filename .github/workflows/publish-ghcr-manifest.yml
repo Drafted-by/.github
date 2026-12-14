@@ -1,0 +1,329 @@
+name: Publish GHCR image and production manifest
+
+on:
+  workflow_call:
+    inputs:
+      image_repo:
+        description: "Immutable GHCR image repository (e.g. ghcr.io/drafted-by/fixou)"
+        required: true
+        type: string
+      concurrency_group:
+        description: "Publisher serialization group (e.g. fixou-publisher)"
+        required: true
+        type: string
+      commit:
+        description: "Optional previously qualified source SHA for rollback without rebuilding"
+        required: false
+        default: ""
+        type: string
+      publish_only:
+        description: "Explicit manual publish authorization from workflow_dispatch"
+        required: false
+        default: false
+        type: boolean
+      auto_publish:
+        description: "Opt-in repository variable value (must equal 1 to allow push-to-main publish)"
+        required: false
+        default: ""
+        type: string
+      build_args:
+        description: "Newline-separated public Docker build-args (SOURCE_COMMIT is added automatically)"
+        required: false
+        default: ""
+        type: string
+      docker_context:
+        description: "Docker build context relative to repository root"
+        required: false
+        default: "."
+        type: string
+      dockerfile:
+        description: "Optional Dockerfile path relative to repository root"
+        required: false
+        default: ""
+        type: string
+      platforms:
+        description: "Target image platforms"
+        required: false
+        default: "linux/amd64"
+        type: string
+      node_version:
+        description: "Node.js version"
+        required: false
+        default: "24.22.3"
+        type: string
+      verify_build_env_script:
+        description: "Optional repository script validating BUILD_ARGS before Docker build"
+        required: false
+        default: ""
+        type: string
+      check_private_script:
+        description: "Optional script verifying private repository and GHCR package visibility"
+        required: false
+        default: "scripts/check-package-private.mjs"
+        type: string
+      manifest_script:
+        description: "Script implementing lookup, prepare, and advance for the production manifest"
+        required: false
+        default: "scripts/release-manifest.mjs"
+        type: string
+      smoke_script:
+        description: "Script running isolated smoke test against the exact registry digest"
+        required: false
+        default: "scripts/smoke-image.mjs"
+        type: string
+      contract_script:
+        description: "Script creating the verifiable release contract"
+        required: false
+        default: "scripts/release-contract.mjs"
+        type: string
+      runs_on:
+        description: "Runner label"
+        required: false
+        default: "ubuntu-24.04"
+        type: string
+    outputs:
+      status:
+        description: "Outcome: published, superseded, or held"
+        value: ${{ jobs.publish.outputs.status }}
+      digest:
+        description: "Published or reused image digest"
+        value: ${{ jobs.publish.outputs.digest }}
+      manifest_sha:
+        description: "Production manifest commit SHA"
+        value: ${{ jobs.publish.outputs.manifest_sha }}
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  publish:
+    name: Publish qualified image
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+    concurrency:
+      group: ${{ inputs.concurrency_group }}
+      cancel-in-progress: false
+    outputs:
+      status: ${{ steps.outcome.outputs.status }}
+      digest: ${{ steps.existing.outputs.digest || steps.image.outputs.digest }}
+      manifest_sha: ${{ steps.release.outputs.commit }}
+    env:
+      RELEASE_SHA: ${{ inputs.commit || github.sha }}
+      ROLLBACK: ${{ inputs.commit != '' }}
+    steps:
+      - name: Enforce main-only and AUTO_PUBLISH HOLD guard
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          AUTO_PUBLISH: ${{ inputs.auto_publish }}
+          PUBLISH_ONLY: ${{ inputs.publish_only }}
+        run: |
+          set -euo pipefail
+
+          if [ "$REF_NAME" != "refs/heads/main" ]; then
+            echo "::error::Release publication is restricted to refs/heads/main (got $REF_NAME)" >&2
+            exit 1
+          fi
+
+          if ! [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid RELEASE_SHA" >&2
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            if [ "$AUTO_PUBLISH" != "1" ]; then
+              echo "::notice::HOLD: AUTO_PUBLISH is not 1; skipping publish on push to main."
+              echo "proceed=false" >> "$GITHUB_OUTPUT"
+              echo "reason=held" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$PUBLISH_ONLY" != "true" ]; then
+              echo "::notice::HOLD: publish_only is false; skipping publish."
+              echo "proceed=false" >> "$GITHUB_OUTPUT"
+              echo "reason=held" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
+            echo "::error::Unsupported publish event: $EVENT_NAME" >&2
+            exit 1
+          fi
+
+          echo "proceed=true" >> "$GITHUB_OUTPUT"
+          echo "reason=authorized" >> "$GITHUB_OUTPUT"
+
+      - name: Check if main moved ahead
+        id: current_main
+        if: steps.gate.outputs.proceed == 'true' && env.ROLLBACK != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          head_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+          if [ "$head_sha" != "$RELEASE_SHA" ]; then
+            echo "::notice::Superseded: main HEAD is $head_sha (target was $RELEASE_SHA); skipping build and publish."
+            echo "superseded=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true'
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true'
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Verify reviewed public build configuration
+        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true' && inputs.verify_build_env_script != ''
+        env:
+          BUILD_ARGS: ${{ inputs.build_args }}
+          VERIFY_SCRIPT: ${{ inputs.verify_build_env_script }}
+        run: |
+          set -euo pipefail
+          [[ "$VERIFY_SCRIPT" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$VERIFY_SCRIPT" != *".."* ]] || { echo "::error::Invalid verify_build_env_script path" >&2; exit 1; }
+          node -- "$VERIFY_SCRIPT"
+
+      - name: Require private repository and package before publishing
+        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true' && inputs.check_private_script != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK_PRIVATE_SCRIPT: ${{ inputs.check_private_script }}
+        run: |
+          set -euo pipefail
+          [[ "$CHECK_PRIVATE_SCRIPT" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$CHECK_PRIVATE_SCRIPT" != *".."* ]] || { echo "::error::Invalid check_private_script path" >&2; exit 1; }
+          node -- "$CHECK_PRIVATE_SCRIPT" before
+
+      - name: Find an already qualified image
+        id: existing
+        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST_SCRIPT: ${{ inputs.manifest_script }}
+        run: |
+          set -euo pipefail
+          [[ "$MANIFEST_SCRIPT" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$MANIFEST_SCRIPT" != *".."* ]] || { echo "::error::Invalid manifest_script path" >&2; exit 1; }
+          node -- "$MANIFEST_SCRIPT" lookup
+
+      - name: Check out the requested source
+        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.RELEASE_SHA }}
+          path: source
+          persist-credentials: false
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true' && steps.existing.outputs.digest == ''
+
+      - name: Build and publish the candidate
+        id: image
+        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true' && steps.existing.outputs.digest == ''
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ inputs.docker_context == '.' && 'source' || format('source/{0}', inputs.docker_context) }}
+          file: ${{ inputs.dockerfile != '' && format('source/{0}', inputs.dockerfile) || '' }}
+          platforms: ${{ inputs.platforms }}
+          push: true
+          tags: ${{ inputs.image_repo }}:sha-${{ env.RELEASE_SHA }}
+          provenance: mode=min
+          build-args: |
+            SOURCE_COMMIT=${{ env.RELEASE_SHA }}
+            ${{ inputs.build_args }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify private package visibility
+        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true' && inputs.check_private_script != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK_PRIVATE_SCRIPT: ${{ inputs.check_private_script }}
+        run: |
+          set -euo pipefail
+          node -- "$CHECK_PRIVATE_SCRIPT" after
+
+      - name: Test the exact registry image without production secrets
+        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true'
+        env:
+          IMAGE_REF: ${{ inputs.image_repo }}@${{ steps.existing.outputs.digest || steps.image.outputs.digest }}
+          SMOKE_SCRIPT: ${{ inputs.smoke_script }}
+        run: |
+          set -euo pipefail
+          [[ "$SMOKE_SCRIPT" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$SMOKE_SCRIPT" != *".."* ]] || { echo "::error::Invalid smoke_script path" >&2; exit 1; }
+          node -- "$SMOKE_SCRIPT"
+
+      # 3-step contract ordering:
+      # 1) prepare: create the manifest commit without advancing refs/heads/production
+      # 2) create + upload release-contract artifact
+      # 3) advance: atomically advance refs/heads/production only after artifact upload succeeds
+      - name: Prepare the qualified production manifest
+        id: release
+        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_DIGEST: ${{ steps.existing.outputs.digest || steps.image.outputs.digest }}
+          MANIFEST_SCRIPT: ${{ inputs.manifest_script }}
+        run: |
+          set -euo pipefail
+          node -- "$MANIFEST_SCRIPT" prepare
+
+      - name: Create the verifiable release contract
+        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_DIGEST: ${{ steps.existing.outputs.digest || steps.image.outputs.digest }}
+          MANIFEST_SHA: ${{ steps.release.outputs.commit }}
+          CONTRACT_SCRIPT: ${{ inputs.contract_script }}
+        run: |
+          set -euo pipefail
+          [[ "$CONTRACT_SCRIPT" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$CONTRACT_SCRIPT" != *".."* ]] || { echo "::error::Invalid contract_script path" >&2; exit 1; }
+          node -- "$CONTRACT_SCRIPT" create --output release-contract.json
+
+      - name: Store the release contract
+        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-contract-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release-contract.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Advance production ref to the verified manifest
+        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true' && steps.release.outputs.unchanged != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_DIGEST: ${{ steps.existing.outputs.digest || steps.image.outputs.digest }}
+          MANIFEST_SHA: ${{ steps.release.outputs.commit }}
+          MANIFEST_SCRIPT: ${{ inputs.manifest_script }}
+        run: |
+          set -euo pipefail
+          node -- "$MANIFEST_SCRIPT" advance
+
+      - name: Record publish outcome
+        id: outcome
+        if: ${{ !cancelled() }}
+        env:
+          PROCEED: ${{ steps.gate.outputs.proceed }}
+          SUPERSEDED: ${{ steps.current_main.outputs.superseded }}
+        run: |
+          set -euo pipefail
+          if [ "$PROCEED" != "true" ]; then
+            echo "status=held" >> "$GITHUB_OUTPUT"
+          elif [ "$SUPERSEDED" = "true" ]; then
+            echo "status=superseded" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=published" >> "$GITHUB_OUTPUT"
+          fi
