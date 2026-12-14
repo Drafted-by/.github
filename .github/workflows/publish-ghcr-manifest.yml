@@ -11,6 +11,10 @@ on:
         description: "Publisher serialization group (e.g. fixou-publisher)"
         required: true
         type: string
+      check_result:
+        description: "Result of the caller Check job (must equal success)"
+        required: true
+        type: string
       commit:
         description: "Optional previously qualified source SHA for rollback without rebuilding"
         required: false
@@ -27,7 +31,7 @@ on:
         default: ""
         type: string
       build_args:
-        description: "Newline-separated public Docker build-args (SOURCE_COMMIT is added automatically)"
+        description: "Newline-separated public Docker build-args (SOURCE_COMMIT is appended last)"
         required: false
         default: ""
         type: string
@@ -83,8 +87,8 @@ on:
         type: string
     outputs:
       status:
-        description: "Outcome: published, superseded, or held"
-        value: ${{ jobs.publish.outputs.status }}
+        description: "Outcome: published, superseded, held, or failed"
+        value: ${{ jobs.publish.outputs.status || jobs.gate.outputs.status || 'failed' }}
       digest:
         description: "Published or reused image digest"
         value: ${{ jobs.publish.outputs.digest }}
@@ -93,12 +97,127 @@ on:
         value: ${{ jobs.publish.outputs.manifest_sha }}
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
+  # Read-only gate runs outside the publisher concurrency group so held or superseded pushes
+  # never cancel a pending manual publish or rollback and never receive write tokens.
+  gate:
+    name: Authorize publish
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      proceed: ${{ steps.gate.outputs.proceed }}
+      status: ${{ steps.gate.outputs.status }}
+    env:
+      RELEASE_SHA: ${{ inputs.commit || github.sha }}
+      ROLLBACK: ${{ inputs.commit != '' }}
+    steps:
+      - name: Enforce Check, main-only, AUTO_PUBLISH HOLD, input validation, and current main HEAD
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          CHECK_RESULT: ${{ inputs.check_result }}
+          AUTO_PUBLISH: ${{ inputs.auto_publish }}
+          PUBLISH_ONLY: ${{ inputs.publish_only }}
+          IMAGE_REPO: ${{ inputs.image_repo }}
+          DOCKER_CONTEXT: ${{ inputs.docker_context }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          VERIFY_SCRIPT: ${{ inputs.verify_build_env_script }}
+          CHECK_PRIVATE_SCRIPT: ${{ inputs.check_private_script }}
+          MANIFEST_SCRIPT: ${{ inputs.manifest_script }}
+          SMOKE_SCRIPT: ${{ inputs.smoke_script }}
+          CONTRACT_SCRIPT: ${{ inputs.contract_script }}
+        run: |
+          set -euo pipefail
+
+          if [ "$CHECK_RESULT" != "success" ]; then
+            echo "::error::Cannot publish unless Check succeeded (got check_result=$CHECK_RESULT)" >&2
+            exit 1
+          fi
+
+          if [ "$REF_NAME" != "refs/heads/main" ]; then
+            echo "::error::Release publication is restricted to refs/heads/main (got $REF_NAME)" >&2
+            exit 1
+          fi
+
+          if ! [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid RELEASE_SHA" >&2
+            exit 1
+          fi
+
+          if ! [[ "$IMAGE_REPO" =~ ^ghcr\.io/[a-z0-9._/-]+$ ]] || [[ "$IMAGE_REPO" == *".."* ]]; then
+            echo "::error::Invalid image_repo" >&2
+            exit 1
+          fi
+
+          check_rel_path() {
+            local label="$1"
+            local val="$2"
+            local allow_empty="$3"
+            if [ -z "$val" ]; then
+              if [ "$allow_empty" = "true" ]; then return 0; fi
+              echo "::error::Missing required path input: $label" >&2
+              exit 1
+            fi
+            if ! [[ "$val" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$val" == *".."* ]] || [[ "$val" == /* ]]; then
+              echo "::error::Invalid relative path for $label" >&2
+              exit 1
+            fi
+          }
+
+          check_rel_path docker_context "$DOCKER_CONTEXT" false
+          check_rel_path dockerfile "$DOCKERFILE" true
+          check_rel_path verify_build_env_script "$VERIFY_SCRIPT" true
+          check_rel_path check_private_script "$CHECK_PRIVATE_SCRIPT" true
+          check_rel_path manifest_script "$MANIFEST_SCRIPT" false
+          check_rel_path smoke_script "$SMOKE_SCRIPT" false
+          check_rel_path contract_script "$CONTRACT_SCRIPT" false
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            if [ "$ROLLBACK" = "true" ]; then
+              echo "::error::Rollback commit input is forbidden on push events" >&2
+              exit 1
+            fi
+            if [ "$AUTO_PUBLISH" != "1" ]; then
+              echo "::notice::HOLD: AUTO_PUBLISH is not 1; skipping publish on push to main."
+              echo "proceed=false" >> "$GITHUB_OUTPUT"
+              echo "status=held" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$PUBLISH_ONLY" != "true" ]; then
+              echo "::notice::HOLD: publish_only is false; skipping publish."
+              echo "proceed=false" >> "$GITHUB_OUTPUT"
+              echo "status=held" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
+            echo "::error::Unsupported publish event: $EVENT_NAME" >&2
+            exit 1
+          fi
+
+          if [ "$ROLLBACK" != "true" ]; then
+            head_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+            if [ "$head_sha" != "$RELEASE_SHA" ]; then
+              echo "::notice::Superseded: main HEAD is $head_sha (target was $RELEASE_SHA); skipping build and publish."
+              echo "proceed=false" >> "$GITHUB_OUTPUT"
+              echo "status=superseded" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          echo "proceed=true" >> "$GITHUB_OUTPUT"
+          echo "status=authorized" >> "$GITHUB_OUTPUT"
+
   publish:
     name: Publish qualified image
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.outputs.proceed == 'true' }}
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: 30
     permissions:
@@ -115,51 +234,9 @@ jobs:
       RELEASE_SHA: ${{ inputs.commit || github.sha }}
       ROLLBACK: ${{ inputs.commit != '' }}
     steps:
-      - name: Enforce main-only and AUTO_PUBLISH HOLD guard
-        id: gate
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref }}
-          AUTO_PUBLISH: ${{ inputs.auto_publish }}
-          PUBLISH_ONLY: ${{ inputs.publish_only }}
-        run: |
-          set -euo pipefail
-
-          if [ "$REF_NAME" != "refs/heads/main" ]; then
-            echo "::error::Release publication is restricted to refs/heads/main (got $REF_NAME)" >&2
-            exit 1
-          fi
-
-          if ! [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Invalid RELEASE_SHA" >&2
-            exit 1
-          fi
-
-          if [ "$EVENT_NAME" = "push" ]; then
-            if [ "$AUTO_PUBLISH" != "1" ]; then
-              echo "::notice::HOLD: AUTO_PUBLISH is not 1; skipping publish on push to main."
-              echo "proceed=false" >> "$GITHUB_OUTPUT"
-              echo "reason=held" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            if [ "$PUBLISH_ONLY" != "true" ]; then
-              echo "::notice::HOLD: publish_only is false; skipping publish."
-              echo "proceed=false" >> "$GITHUB_OUTPUT"
-              echo "reason=held" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          else
-            echo "::error::Unsupported publish event: $EVENT_NAME" >&2
-            exit 1
-          fi
-
-          echo "proceed=true" >> "$GITHUB_OUTPUT"
-          echo "reason=authorized" >> "$GITHUB_OUTPUT"
-
-      - name: Check if main moved ahead
+      - name: Check if main moved ahead before build
         id: current_main
-        if: steps.gate.outputs.proceed == 'true' && env.ROLLBACK != 'true'
+        if: env.ROLLBACK != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -171,48 +248,51 @@ jobs:
           fi
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true'
+        if: steps.current_main.outputs.superseded != 'true'
         with:
           persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true'
+        if: steps.current_main.outputs.superseded != 'true'
         with:
           node-version: ${{ inputs.node_version }}
 
       - name: Verify reviewed public build configuration
-        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true' && inputs.verify_build_env_script != ''
+        if: steps.current_main.outputs.superseded != 'true' && inputs.verify_build_env_script != ''
         env:
           BUILD_ARGS: ${{ inputs.build_args }}
           VERIFY_SCRIPT: ${{ inputs.verify_build_env_script }}
         run: |
           set -euo pipefail
-          [[ "$VERIFY_SCRIPT" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$VERIFY_SCRIPT" != *".."* ]] || { echo "::error::Invalid verify_build_env_script path" >&2; exit 1; }
           node -- "$VERIFY_SCRIPT"
 
       - name: Require private repository and package before publishing
-        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true' && inputs.check_private_script != ''
+        if: steps.current_main.outputs.superseded != 'true' && inputs.check_private_script != ''
         env:
           GH_TOKEN: ${{ github.token }}
           CHECK_PRIVATE_SCRIPT: ${{ inputs.check_private_script }}
         run: |
           set -euo pipefail
-          [[ "$CHECK_PRIVATE_SCRIPT" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$CHECK_PRIVATE_SCRIPT" != *".."* ]] || { echo "::error::Invalid check_private_script path" >&2; exit 1; }
           node -- "$CHECK_PRIVATE_SCRIPT" before
 
       - name: Find an already qualified image
         id: existing
-        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true'
+        if: steps.current_main.outputs.superseded != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           MANIFEST_SCRIPT: ${{ inputs.manifest_script }}
         run: |
           set -euo pipefail
-          [[ "$MANIFEST_SCRIPT" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$MANIFEST_SCRIPT" != *".."* ]] || { echo "::error::Invalid manifest_script path" >&2; exit 1; }
           node -- "$MANIFEST_SCRIPT" lookup
 
+      - name: Refuse rebuilding on rollback without a previously qualified digest
+        if: steps.current_main.outputs.superseded != 'true' && env.ROLLBACK == 'true' && steps.existing.outputs.digest == ''
+        run: |
+          echo "::error::Rollback requires a previously qualified image; rebuilding old code is forbidden" >&2
+          exit 1
+
       - name: Check out the requested source
-        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true'
+        if: steps.current_main.outputs.superseded != 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.RELEASE_SHA }}
@@ -220,18 +300,18 @@ jobs:
           persist-credentials: false
 
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true'
+        if: steps.current_main.outputs.superseded != 'true'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true' && steps.existing.outputs.digest == ''
+        if: steps.current_main.outputs.superseded != 'true' && steps.existing.outputs.digest == ''
 
       - name: Build and publish the candidate
         id: image
-        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true' && steps.existing.outputs.digest == ''
+        if: steps.current_main.outputs.superseded != 'true' && steps.existing.outputs.digest == ''
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: ${{ inputs.docker_context == '.' && 'source' || format('source/{0}', inputs.docker_context) }}
@@ -241,13 +321,13 @@ jobs:
           tags: ${{ inputs.image_repo }}:sha-${{ env.RELEASE_SHA }}
           provenance: mode=min
           build-args: |
-            SOURCE_COMMIT=${{ env.RELEASE_SHA }}
             ${{ inputs.build_args }}
+            SOURCE_COMMIT=${{ env.RELEASE_SHA }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Verify private package visibility
-        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true' && inputs.check_private_script != ''
+        if: steps.current_main.outputs.superseded != 'true' && inputs.check_private_script != ''
         env:
           GH_TOKEN: ${{ github.token }}
           CHECK_PRIVATE_SCRIPT: ${{ inputs.check_private_script }}
@@ -256,14 +336,26 @@ jobs:
           node -- "$CHECK_PRIVATE_SCRIPT" after
 
       - name: Test the exact registry image without production secrets
-        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true'
+        if: steps.current_main.outputs.superseded != 'true'
         env:
           IMAGE_REF: ${{ inputs.image_repo }}@${{ steps.existing.outputs.digest || steps.image.outputs.digest }}
           SMOKE_SCRIPT: ${{ inputs.smoke_script }}
         run: |
           set -euo pipefail
-          [[ "$SMOKE_SCRIPT" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$SMOKE_SCRIPT" != *".."* ]] || { echo "::error::Invalid smoke_script path" >&2; exit 1; }
           node -- "$SMOKE_SCRIPT"
+
+      - name: Check if main moved ahead during build and smoke
+        id: current_main_late
+        if: steps.current_main.outputs.superseded != 'true' && env.ROLLBACK != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          head_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+          if [ "$head_sha" != "$RELEASE_SHA" ]; then
+            echo "::notice::Superseded: main HEAD moved to $head_sha during build (target was $RELEASE_SHA); skipping manifest promotion."
+            echo "superseded=true" >> "$GITHUB_OUTPUT"
+          fi
 
       # 3-step contract ordering:
       # 1) prepare: create the manifest commit without advancing refs/heads/production
@@ -271,7 +363,7 @@ jobs:
       # 3) advance: atomically advance refs/heads/production only after artifact upload succeeds
       - name: Prepare the qualified production manifest
         id: release
-        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true'
+        if: steps.current_main.outputs.superseded != 'true' && steps.current_main_late.outputs.superseded != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           IMAGE_DIGEST: ${{ steps.existing.outputs.digest || steps.image.outputs.digest }}
@@ -281,7 +373,7 @@ jobs:
           node -- "$MANIFEST_SCRIPT" prepare
 
       - name: Create the verifiable release contract
-        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true'
+        if: steps.current_main.outputs.superseded != 'true' && steps.current_main_late.outputs.superseded != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           IMAGE_DIGEST: ${{ steps.existing.outputs.digest || steps.image.outputs.digest }}
@@ -289,11 +381,10 @@ jobs:
           CONTRACT_SCRIPT: ${{ inputs.contract_script }}
         run: |
           set -euo pipefail
-          [[ "$CONTRACT_SCRIPT" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$CONTRACT_SCRIPT" != *".."* ]] || { echo "::error::Invalid contract_script path" >&2; exit 1; }
           node -- "$CONTRACT_SCRIPT" create --output release-contract.json
 
       - name: Store the release contract
-        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true'
+        if: steps.current_main.outputs.superseded != 'true' && steps.current_main_late.outputs.superseded != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-contract-${{ github.run_id }}-${{ github.run_attempt }}
@@ -302,7 +393,8 @@ jobs:
           retention-days: 90
 
       - name: Advance production ref to the verified manifest
-        if: steps.gate.outputs.proceed == 'true' && steps.current_main.outputs.superseded != 'true' && steps.release.outputs.unchanged != 'true'
+        id: advance
+        if: steps.current_main.outputs.superseded != 'true' && steps.current_main_late.outputs.superseded != 'true' && steps.release.outputs.unchanged != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           IMAGE_DIGEST: ${{ steps.existing.outputs.digest || steps.image.outputs.digest }}
@@ -314,16 +406,21 @@ jobs:
 
       - name: Record publish outcome
         id: outcome
-        if: ${{ !cancelled() }}
+        if: ${{ always() && !cancelled() }}
         env:
-          PROCEED: ${{ steps.gate.outputs.proceed }}
-          SUPERSEDED: ${{ steps.current_main.outputs.superseded }}
+          JOB_STATUS: ${{ job.status }}
+          SUPERSEDED_EARLY: ${{ steps.current_main.outputs.superseded }}
+          SUPERSEDED_LATE: ${{ steps.current_main_late.outputs.superseded }}
+          ADVANCE_OUTCOME: ${{ steps.advance.outcome }}
+          UNCHANGED: ${{ steps.release.outputs.unchanged }}
         run: |
           set -euo pipefail
-          if [ "$PROCEED" != "true" ]; then
-            echo "status=held" >> "$GITHUB_OUTPUT"
-          elif [ "$SUPERSEDED" = "true" ]; then
+          if [ "$SUPERSEDED_EARLY" = "true" ] || [ "$SUPERSEDED_LATE" = "true" ]; then
             echo "status=superseded" >> "$GITHUB_OUTPUT"
-          else
+          elif [ "$JOB_STATUS" != "success" ]; then
+            echo "status=failed" >> "$GITHUB_OUTPUT"
+          elif [ "$ADVANCE_OUTCOME" = "success" ] || [ "$UNCHANGED" = "true" ]; then
             echo "status=published" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=failed" >> "$GITHUB_OUTPUT"
           fi

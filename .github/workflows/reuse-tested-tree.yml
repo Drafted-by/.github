@@ -33,7 +33,7 @@ on:
         description: "true when Verify and Tests can be safely skipped"
         value: ${{ jobs.reuse.outputs.skip }}
       reason:
-        description: "Decision reason (rollback-qualified, pr-tree-reused, not-applicable, no-match)"
+        description: "Decision reason (rollback-qualified, pr-tree-reused, not-applicable, no-match, lookup-error)"
         value: ${{ jobs.reuse.outputs.reason }}
 
 permissions:
@@ -86,12 +86,19 @@ jobs:
           fi
 
           if [ "$ROLLBACK" = "true" ]; then
-            if [ -n "$IMAGE_REPO" ] && [[ "$PRODUCTION_REF" =~ ^[A-Za-z0-9._/-]+$ ]]; then
-              raw="$(gh api "repos/$GITHUB_REPOSITORY/contents/releases/$TARGET_SHA.json?ref=$PRODUCTION_REF" --jq .content 2>/dev/null)" || raw=""
-              if [ -n "$raw" ] && printf "%s" "$raw" | base64 -d | jq -e --arg sha "$TARGET_SHA" --arg image "$IMAGE_REPO" '.source == $sha and .image == $image and (.digest | type == "string" and test("^sha256:[a-f0-9]{64}$"))' >/dev/null 2>&1; then
-                echo "Rollback target $TARGET_SHA matches qualified record in $PRODUCTION_REF:releases/$TARGET_SHA.json; skipping Verify and Tests"
-                echo "skip=true" >> "$GITHUB_OUTPUT"
-                echo "reason=rollback-qualified" >> "$GITHUB_OUTPUT"
+            if [ -n "$IMAGE_REPO" ] && [[ "$PRODUCTION_REF" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$PRODUCTION_REF" != *".."* ]] && [[ "$PRODUCTION_REF" != /* ]]; then
+              raw=""
+              if raw="$(gh api "repos/$GITHUB_REPOSITORY/contents/releases/$TARGET_SHA.json?ref=$PRODUCTION_REF" --jq .content 2>/dev/null)"; then
+                if [ -n "$raw" ] && printf "%s" "$raw" | base64 -d | jq -e --arg sha "$TARGET_SHA" --arg image "$IMAGE_REPO" '.source == $sha and .image == $image and (.digest | type == "string" and test("^sha256:[a-f0-9]{64}$"))' >/dev/null 2>&1; then
+                  echo "Rollback target $TARGET_SHA matches qualified record in $PRODUCTION_REF:releases/$TARGET_SHA.json; skipping Verify and Tests"
+                  echo "skip=true" >> "$GITHUB_OUTPUT"
+                  echo "reason=rollback-qualified" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+              else
+                echo "::warning::Could not read $PRODUCTION_REF:releases/$TARGET_SHA.json; failing closed and running full verification"
+                echo "skip=false" >> "$GITHUB_OUTPUT"
+                echo "reason=lookup-error" >> "$GITHUB_OUTPUT"
                 exit 0
               fi
             fi
@@ -101,24 +108,54 @@ jobs:
             exit 0
           fi
 
-          tree="$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$TARGET_SHA" --jq .tree.sha 2>/dev/null)" || tree=""
-          run_ids=""
-          if [[ "$tree" =~ ^[0-9a-f]{40}$ ]]; then
-            run_ids="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=tested-tree-$tree&per_page=100" 2>/dev/null \
-              | jq -r --argjson repo_id "$GITHUB_REPOSITORY_ID" '[.artifacts[] | select(.expired == false and .workflow_run.head_repository_id == $repo_id) | .workflow_run.id] | unique | .[]' 2>/dev/null)" || run_ids=""
+          if ! tree="$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$TARGET_SHA" --jq .tree.sha 2>/dev/null)"; then
+            echo "::warning::GitHub API failed resolving tree for $TARGET_SHA; failing closed"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "reason=lookup-error" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
+          if ! [[ "$tree" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "reason=no-match" >> "$GITHUB_OUTPUT"
+            echo "Unexpected tree SHA; failing closed and running full verification"
+            exit 0
+          fi
+
+          if ! artifacts_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=tested-tree-$tree&per_page=100" 2>/dev/null)"; then
+            echo "::warning::GitHub API failed listing tested-tree-$tree artifacts; failing closed"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "reason=lookup-error" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          run_ids="$(printf "%s" "$artifacts_json" \
+            | jq -r --argjson repo_id "$GITHUB_REPOSITORY_ID" '[.artifacts[] | select(.expired == false and .workflow_run.head_repository_id == $repo_id) | .workflow_run.id] | unique | .[]' 2>/dev/null)" || run_ids=""
+
+          had_lookup_error="false"
           for run_id in $run_ids; do
-            matched="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" 2>/dev/null \
-              | jq -r --arg wf "$WORKFLOW_PATH" '.event == "pull_request" and .path == $wf and .conclusion == "success"' 2>/dev/null)" || matched=""
-            if [ "$matched" = "true" ]; then
-              echo "Tree $tree already passed Check in pull request run $run_id; skipping Verify and Tests"
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-              echo "reason=pr-tree-reused" >> "$GITHUB_OUTPUT"
-              exit 0
+            if run_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" 2>/dev/null)"; then
+              matched="$(printf "%s" "$run_json" \
+                | jq -r --arg wf "$WORKFLOW_PATH" '.event == "pull_request" and .path == $wf and .conclusion == "success"' 2>/dev/null)" || matched=""
+              if [ "$matched" = "true" ]; then
+                echo "Tree $tree already passed Check in pull request run $run_id; skipping Verify and Tests"
+                echo "skip=true" >> "$GITHUB_OUTPUT"
+                echo "reason=pr-tree-reused" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            else
+              echo "::warning::GitHub API failed inspecting workflow run $run_id"
+              had_lookup_error="true"
             fi
           done
 
-          echo "No successful pull request check of tree ${tree:-unknown}; running Verify and Tests"
+          if [ "$had_lookup_error" = "true" ]; then
+            echo "Lookup encountered an API error for tree $tree; failing closed and running Verify and Tests"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "reason=lookup-error" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "No successful pull request check of tree $tree; running Verify and Tests"
           echo "skip=false" >> "$GITHUB_OUTPUT"
           echo "reason=no-match" >> "$GITHUB_OUTPUT"

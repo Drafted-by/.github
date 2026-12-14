@@ -23,7 +23,7 @@ on:
         default: ""
         type: string
       wait_timeout_seconds:
-        description: "Maximum seconds to wait for health_url to serve wait_for_sha"
+        description: "Maximum seconds (1..600) to wait for health_url to serve wait_for_sha"
         required: false
         default: 420
         type: number
@@ -53,7 +53,7 @@ on:
         default: false
         type: boolean
       run_notify:
-        description: "Run the notification job"
+        description: "Run the notification job (still gated to non-PR refs/heads/main)"
         required: false
         default: true
         type: boolean
@@ -99,21 +99,22 @@ jobs:
           VALIDATE_SCRIPT: ${{ inputs.validate_script }}
         run: |
           set -euo pipefail
-          [[ "$VALIDATE_SCRIPT" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$VALIDATE_SCRIPT" != *".."* ]] || { echo "::error::Invalid validate_script path" >&2; exit 1; }
+          [[ "$VALIDATE_SCRIPT" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$VALIDATE_SCRIPT" != *".."* ]] && [[ "$VALIDATE_SCRIPT" != /* ]] || { echo "::error::Invalid validate_script path" >&2; exit 1; }
           node --test -- "$VALIDATE_SCRIPT"
 
   notify:
     name: notify
-    if: ${{ inputs.run_notify }}
+    if: ${{ inputs.run_notify && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: 15
     concurrency:
       group: indexnow-${{ inputs.site }}
       cancel-in-progress: false
     steps:
-      - name: Wait for live health endpoint to serve target SHA
+      - name: Validate inputs and wait for live health endpoint to serve target SHA
         id: wait_health
         env:
+          SITE: ${{ inputs.site }}
           HEALTH_URL: ${{ inputs.health_url }}
           HEALTH_SHA_FIELD: ${{ inputs.health_sha_field }}
           WAIT_FOR_SHA: ${{ inputs.wait_for_sha }}
@@ -123,22 +124,27 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [ -z "$WAIT_FOR_SHA" ] || [ -z "$HEALTH_URL" ]; then
-            echo "No target SHA or health URL configured; proceeding directly to IndexNow sync"
+          if ! [[ "$SITE" =~ ^[a-z0-9][a-z0-9.-]*$ ]]; then
+            echo "::error::Invalid site identifier" >&2
+            exit 1
+          fi
+
+          if [ -z "$WAIT_FOR_SHA" ]; then
+            echo "No target SHA requested; proceeding directly to IndexNow sync"
             echo "ready=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          if ! [[ "$HEALTH_URL" =~ ^https://[^[:space:]]+$ ]]; then
-            echo "::error::health_url must be an HTTPS URL" >&2
+          if [ -z "$HEALTH_URL" ] || ! [[ "$HEALTH_URL" =~ ^https://[^[:space:]]+$ ]]; then
+            echo "::error::health_url must be a non-empty HTTPS URL when wait_for_sha is set" >&2
             exit 1
           fi
           if ! [[ "$WAIT_FOR_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::wait_for_sha must be a 40-character commit SHA" >&2
             exit 1
           fi
-          if ! [[ "$WAIT_TIMEOUT_SECONDS" =~ ^[0-9]+$ ]] || [ "$WAIT_TIMEOUT_SECONDS" -le 0 ]; then
-            echo "::error::wait_timeout_seconds must be a positive integer" >&2
+          if ! [[ "$WAIT_TIMEOUT_SECONDS" =~ ^[0-9]+$ ]] || [ "$WAIT_TIMEOUT_SECONDS" -le 0 ] || [ "$WAIT_TIMEOUT_SECONDS" -gt 600 ]; then
+            echo "::error::wait_timeout_seconds must be an integer between 1 and 600" >&2
             exit 1
           fi
           if ! [[ "$POLL_INTERVAL_SECONDS" =~ ^[0-9]+$ ]] || [ "$POLL_INTERVAL_SECONDS" -le 0 ]; then
@@ -152,21 +158,29 @@ jobs:
             body="$(curl -fsS --max-time 15 -H "Cache-Control: no-cache" "$HEALTH_URL" 2>/dev/null)" || body=""
             live_sha=""
             if [ -n "$body" ]; then
-              live_sha="$(printf "%s" "$body" | jq -r --arg field "$HEALTH_SHA_FIELD" '.[$field] // .release // .sha // .commit // empty' 2>/dev/null)" || live_sha=""
-            fi
-            if [ -n "$live_sha" ]; then
-              last_sha="$live_sha"
+              raw_sha="$(printf "%s" "$body" | jq -r --arg field "$HEALTH_SHA_FIELD" '.[$field] // .release // .sha // .commit // empty' 2>/dev/null)" || raw_sha=""
+              if [[ "$raw_sha" =~ ^[0-9a-f]{7,40}$ ]]; then
+                live_sha="$raw_sha"
+                last_sha="$raw_sha"
+              elif [ -n "$raw_sha" ]; then
+                last_sha="invalid"
+              fi
             fi
             if [ "$live_sha" = "$WAIT_FOR_SHA" ]; then
               echo "Live health endpoint $HEALTH_URL is serving target SHA $WAIT_FOR_SHA"
               echo "ready=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            if [ "$SECONDS" -ge "$deadline" ]; then
+            remaining=$((deadline - SECONDS))
+            if [ "$remaining" -le 0 ]; then
               break
             fi
+            sleep_for="$POLL_INTERVAL_SECONDS"
+            if [ "$remaining" -lt "$sleep_for" ]; then
+              sleep_for="$remaining"
+            fi
             echo "Waiting for $HEALTH_URL to serve $WAIT_FOR_SHA (currently: $last_sha)..."
-            sleep "$POLL_INTERVAL_SECONDS"
+            sleep "$sleep_for"
           done
 
           msg="Timed out after ${WAIT_TIMEOUT_SECONDS}s waiting for $HEALTH_URL to serve $WAIT_FOR_SHA (last seen: $last_sha)"
@@ -178,35 +192,35 @@ jobs:
           echo "ready=false" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: steps.wait_health.outputs.ready != 'false'
+        if: steps.wait_health.outputs.ready == 'true'
         with:
           persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        if: steps.wait_health.outputs.ready != 'false'
+        if: steps.wait_health.outputs.ready == 'true'
         with:
           node-version: ${{ inputs.node_version }}
 
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        if: steps.wait_health.outputs.ready != 'false'
+        if: steps.wait_health.outputs.ready == 'true'
         with:
           path: ${{ inputs.state_path }}
-          key: ${{ inputs.cache_prefix }}-${{ inputs.site }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: ${{ inputs.cache_prefix }}-${{ inputs.site }}-
+          key: ${{ inputs.cache_prefix }}__${{ inputs.site }}__${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ inputs.cache_prefix }}__${{ inputs.site }}__
 
       - name: Submit changed public URLs from the stable live release
         id: submit
-        if: steps.wait_health.outputs.ready != 'false'
+        if: steps.wait_health.outputs.ready == 'true'
         env:
           INDEXNOW_SITE: ${{ inputs.site }}
           SYNC_SCRIPT: ${{ inputs.sync_script }}
         run: |
           set -euo pipefail
-          [[ "$SYNC_SCRIPT" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$SYNC_SCRIPT" != *".."* ]] || { echo "::error::Invalid sync_script path" >&2; exit 1; }
+          [[ "$SYNC_SCRIPT" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$SYNC_SCRIPT" != *".."* ]] && [[ "$SYNC_SCRIPT" != /* ]] || { echo "::error::Invalid sync_script path" >&2; exit 1; }
           node -- "$SYNC_SCRIPT"
 
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        if: steps.wait_health.outputs.ready != 'false' && steps.submit.outputs.accepted == 'true'
+        if: steps.wait_health.outputs.ready == 'true' && steps.submit.outputs.accepted == 'true'
         with:
           path: ${{ inputs.state_path }}
-          key: ${{ inputs.cache_prefix }}-${{ inputs.site }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ inputs.cache_prefix }}__${{ inputs.site }}__${{ github.run_id }}-${{ github.run_attempt }}
