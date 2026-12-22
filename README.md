@@ -1,53 +1,136 @@
-# Drafted-by/.github — Reusable Delivery Workflows
+# Drafted-by/.github: shared delivery pieces
 
-Organization-wide, SHA-pinned reusable GitHub Actions workflows (`workflow_call`) shared across `Drafted-by/*` private repositories.
+SHA-pinned composite actions and one reusable workflow shared by the private `Drafted-by/*` repositories.
 
-> **Org Access Requirement**: This repository is private with `actions/permissions/access` set to `organization` (`PUT /repos/Drafted-by/.github/actions/permissions/access` with `access_level=organization`). If a sibling repository fails to resolve a reusable workflow, verify **Settings → Actions → General → Access** is set to **Accessible from repositories in the Drafted-by organization**.
+> This repository is private. `Settings → Actions → General → Access` must stay on **Accessible from repositories in the Drafted-by organization** (`actions/permissions/access` = `organization`), or callers fail to resolve these references.
 
-## Workflows
-
-| Workflow | Purpose | Key Guarantees |
+| Piece | Purpose | Guarantees |
 | --- | --- | --- |
-| `reuse-tested-tree.yml` | Skip `Verify` & `Tests` on `push` / `workflow_dispatch` when the exact Git tree already passed a same-repo PR `delivery.yml` run, or on rollback to a qualified `production:releases/<sha>.json` record. | Fails closed (`skip=false`) on unseen trees, expired artifacts, failed/cancelled PR runs, or API errors (emits `::warning::` and `reason=lookup-error`). |
-| `publish-ghcr-manifest.yml` | Immutable GHCR build/push + private package check + isolated smoke + 3-step contract ordering (`prepare` → `create/upload release-contract` → `advance` `production`). | Read-only `gate` job runs outside publisher concurrency (held/superseded pushes never cancel pending deploys or receive write tokens). Requires `check_result == success`. Never rebuilds on rollback. Never advances `production` before contract upload succeeds. Exits cleanly (`status=superseded`) if `main` moves ahead before or during build. Enforces `AUTO_PUBLISH=1` HOLD guard on `push`. |
-| `indexnow-sync.yml` | Post-release & scheduled IndexNow sitemap sync. | Gated to non-PR `refs/heads/main`. Polls live `/api/health` until the target SHA is served (or skips cleanly on timeout so the next hourly run retries) before submitting URLs. |
+| `actions/start-check` | First step of `Check`. On `push` and `workflow_dispatch`, looks for proof that this exact Git tree already passed a pull request run (`tested-tree-<tree>` artifact), or that a rollback target is a qualified release. Otherwise checks out, proves that the commit is on `main`, installs pnpm, Node.js and the dependencies. | Any doubt, unknown tree or API failure answers `skip=false`: everything runs. |
+| `actions/record-tested-tree` | Last step of `Check` in a pull request. | Records the tree for 30 days. |
+| `actions/after-release` | One job after a publication: wait until the site serves the release, purge the Cloudflare zone, prove that the page is fresh, submit changed URLs to IndexNow. | Fails when the release never goes live, or when the purge is refused or without effect. When a newer release is already live, it stops waiting and purges at once; the newer release purges again in its own run. `check_only` proves the token, zone, health endpoint and page without touching the cache. |
+| `.github/workflows/publish-ghcr-manifest.yml` | One job: authorize → immutable GHCR image → private package check → smoke of the exact digest → `prepare` → release contract → `advance` `production`. | The first step enforces `check_result`, `main`, the `AUTO_PUBLISH` HOLD and the current `main` HEAD. Waiting publications queue in order (`queue: max`), so a late superseded run never cancels the current one. Never rebuilds on rollback. `production` never moves before the contract is uploaded. `status` is `published`, `superseded`, `held` or `failed`. |
 
-## Required Caller Job Permissions & Naming
+Pin every reference to a **full commit SHA of `main`**, with the version in a comment. This repository has no branch protection: never use `@main`.
 
-Called workflows cannot elevate permissions above the caller job. Every caller MUST declare:
+## Minimal caller
 
-| Reusable Workflow | Caller Job Permissions | Naming / Contract Notes |
-| --- | --- | --- |
-| `reuse-tested-tree.yml` | `contents: read`, `actions: read` | Keep `Check` job name unchanged for branch protection. |
-| `publish-ghcr-manifest.yml` | `contents: write`, `packages: write` | Caller job MUST have `needs: check`, `if: ${{ !cancelled() && needs.check.result == 'success' }}`, `name: Publish qualified image`, and pass `check_result: ${{ needs.check.result }}`. Called job id stays `publish` (`GITHUB_JOB` check); GitHub Actions names the job `Publish qualified image / Publish qualified image`. |
-| `indexnow-sync.yml` | `contents: read` | Pass `run_validate: ${{ github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' }}` and `run_notify: ${{ github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event != 'pull_request') }}`. |
-
-> **Residual Risk Note (`reuse-tested-tree.yml`)**: A collaborator with push access who opens a same-repo PR modifying `delivery.yml` could upload a synthetic `tested-tree-<tree>` artifact if the PR passes. This only matters if `main` allows merging without branch protection requiring `Check` and review; keep branch protection enforced on `main`.
-
-## Pinning Policy
-
-Always pin callers to a **full 40-character commit SHA** of `Drafted-by/.github` (never `@main`), with a comment noting the release tag (e.g. `# v1`):
+`.github/workflows/delivery.yml`, for a repository whose suite fits in one job:
 
 ```yaml
-uses: Drafted-by/.github/.github/workflows/reuse-tested-tree.yml@<40-char-sha> # v1
+concurrency:
+  group: delivery-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Check # required by branch protection
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - id: start
+        uses: Drafted-by/.github/actions/start-check@<sha> # v2
+        with:
+          commit: ${{ inputs.commit }}
+          image_repo: ghcr.io/drafted-by/<repo>
+      - if: steps.start.outputs.skip != 'true'
+        run: pnpm lint && pnpm typecheck && pnpm test
+      - if: steps.start.outputs.skip != 'true' && github.event_name == 'pull_request'
+        run: pnpm build
+      - if: steps.start.outputs.skip != 'true' && github.event_name == 'pull_request'
+        uses: Drafted-by/.github/actions/record-tested-tree@<sha> # v2
+        with:
+          tree: ${{ steps.start.outputs.tree }}
+
+  publish:
+    name: Publish qualified image
+    needs: check
+    if: ${{ !cancelled() && needs.check.result == 'success' && github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.publish_only) || (github.event_name == 'push' && vars.AUTO_PUBLISH == '1')) }}
+    permissions:
+      contents: write
+      packages: write
+    uses: Drafted-by/.github/.github/workflows/publish-ghcr-manifest.yml@<sha> # v2
+    with:
+      image_repo: ghcr.io/drafted-by/<repo>
+      concurrency_group: <repo>-publisher
+      check_result: ${{ needs.check.result }}
+      commit: ${{ inputs.commit || '' }}
+      publish_only: ${{ inputs.publish_only == true }}
+      auto_publish: ${{ vars.AUTO_PUBLISH }}
+      build_args: |
+        NEXT_PUBLIC_POSTHOG_KEY=${{ vars.NEXT_PUBLIC_POSTHOG_KEY }}
+
+  after-release:
+    name: After release
+    needs: publish
+    if: ${{ !cancelled() && needs.publish.outputs.status == 'published' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/after-release.yml
+    with:
+      release: ${{ inputs.commit || github.sha }}
+    secrets:
+      CLOUDFLARE_CACHE_PURGE_TOKEN: ${{ secrets.CLOUDFLARE_CACHE_PURGE_TOKEN }}
 ```
 
-## 1-Page Adoption Guide for Sibling Repositories
+Write every guard as `skip != 'true'`, never as `skip == 'false'`: a missing output must run the step.
 
-1. **Split `scripts/release-manifest.mjs` into `lookup`, `prepare`, and `advance`**:
-   - `prepare`: validates `main` HEAD (unless `ROLLBACK=true`), creates the manifest Git commit (parented on current `production` HEAD) **without** updating `refs/heads/production`, and writes `commit=<sha>` and `unchanged=true|false` to `$GITHUB_OUTPUT`.
-   - `advance`: re-checks `main` HEAD (unless `ROLLBACK=true`), verifies `MANIFEST_SHA` is parented on current `production` HEAD, and updates `refs/heads/production` (`force: false`).
-2. **Update `scripts/release-contract.mjs`**:
-   - During `create`, verify `release.json`, `compose.yaml`, and source ancestry against `MANIFEST_SHA` without requiring `refs/heads/production` to point to `MANIFEST_SHA` yet (since `advance` runs after artifact upload).
-   - In `validateProvenance`, accept `Publish qualified image / Publish qualified image` alongside `Publish qualified image`, and accept `event` in `["workflow_dispatch", "push"]` when `AUTO_PUBLISH=1` is used.
-3. **Move public build-arg validation into `scripts/verify-build-env.mjs`** (reads `process.env.BUILD_ARGS` newline-separated `KEY=VALUE` pairs).
-4. **Wire `.github/workflows/delivery.yml`**:
-   - Keep `concurrency` PR-only at top level (`cancel-in-progress: ${{ github.event_name == 'pull_request' }}`).
-   - Replace inline `reuse` job with `uses: Drafted-by/.github/.github/workflows/reuse-tested-tree.yml@<sha> # v1` (`permissions: { contents: read, actions: read }`).
-   - Keep `Verify`, `Tests`, and required `Check` job names intact for branch protection.
-   - Replace inline `publish` job with `uses: Drafted-by/.github/.github/workflows/publish-ghcr-manifest.yml@<sha> # v1` with `needs: check`, `if: ${{ !cancelled() && needs.check.result == 'success' && github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.publish_only) || (github.event_name == 'push' && vars.AUTO_PUBLISH == '1')) }}`, `permissions: { contents: write, packages: write }`, and `check_result: ${{ needs.check.result }}`.
-5. **Wire `.github/workflows/indexnow.yml`**:
-   - Keep `schedule`, `workflow_run` (`Delivery`), `workflow_dispatch`, and `pull_request` triggers.
-   - Call `uses: Drafted-by/.github/.github/workflows/indexnow-sync.yml@<sha> # v1` with `health_url: https://<domain>/api/health`, `wait_for_sha: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || '' }}`, `run_validate`, and `run_notify`.
-6. **Opt in to auto-publish (optional)**:
-   - Set repository variable `AUTO_PUBLISH=1` (`gh variable set AUTO_PUBLISH --body 1 -R Drafted-by/<repo>`) when ready for `push` to `main` to publish automatically. Unset or set to `0` to reinstate a HOLD without changing workflow files.
+A suite split into shards keeps its jobs: a `reuse` job (`if: github.event_name != 'pull_request'`, `setup: 'false'`) takes the decision, each shard calls `start-check` with `lookup: 'false'`, and `Check` aggregates them (see `Drafted-by/fixou`).
+
+`.github/workflows/after-release.yml` replaces `indexnow.yml` and `purge-cloudflare.yml`:
+
+```yaml
+name: After release
+on:
+  workflow_call:
+    inputs:
+      release: { required: true, type: string }
+    secrets:
+      CLOUDFLARE_CACHE_PURGE_TOKEN: { required: true }
+  schedule:
+    - cron: '37 5 * * *' # IndexNow catch-up, once a day at most
+  workflow_dispatch: # immediate purge
+  pull_request:
+    paths: [.github/workflows/after-release.yml]
+permissions:
+  contents: read
+jobs:
+  site:
+    name: Purge and notify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    concurrency:
+      group: after-release-${{ github.event_name }}
+      cancel-in-progress: false
+      queue: max # a cancelled run would make its release contract unusable
+    steps:
+      - uses: Drafted-by/.github/actions/after-release@<sha> # v2
+        with:
+          site: <id in scripts/indexnow-sites.json>
+          page_url: https://<domain>/
+          release: ${{ inputs.release }}
+          purge: ${{ github.event_name != 'schedule' }}
+          check_only: ${{ github.event_name == 'pull_request' }}
+          cloudflare_token: ${{ secrets.CLOUDFLARE_CACHE_PURGE_TOKEN }}
+          cloudflare_zone: ${{ vars.CLOUDFLARE_ZONE_ID }}
+```
+
+actionlint 1.7.12 does not know `queue` yet: copy `.github/actionlint.yaml`, which ignores that message only, and delete it once actionlint supports the key.
+
+Call it from `delivery.yml` only when publishing is enough to deploy (the NAS poller watches `production`). When an operator deploys after `Delivery` has finished, start it on `workflow_run` instead, with the published source SHA as `release` and `wait_seconds: 1800`: the purge stays automatic, the wait stays bounded, and the run fails when the release never goes live.
+
+## What the repository scripts must provide
+
+- `scripts/release-manifest.mjs`: `lookup` (outputs `digest`, and optionally `superseded=true` when there is nothing to deploy), `prepare` (creates the manifest commit without moving `production`; outputs `commit`, and `unchanged=true` or `advance=false` when nothing changed), `advance` (re-checks the `main` HEAD and the parent, then moves `production` with `force: false`).
+- `scripts/release-contract.mjs`: `create` must not require `production` to point to the manifest yet. Its provenance check must accept the job names `Publish qualified image` (inline publisher) and `Publish qualified image / Publish qualified image` (this workflow), and the events `push` and `workflow_dispatch`.
+- `scripts/smoke-image.mjs`, `scripts/check-package-private.mjs` (optional: pass `check_private_script: ''`), and optionally `verify_build_env_script`, which reads `BUILD_ARGS`.
+- A Sentry upload during the Docker build uses the named secret `sentry_auth_token`, mounted as the `SENTRY_AUTH_TOKEN` build secret.
+
+## Rollback and HOLD
+
+`AUTO_PUBLISH=1` lets a push to `main` publish; any other value is a HOLD. Unset it before dispatching a rollback: otherwise the next push to `main` publishes `main` again.
+
+> **Residual risk of tree reuse**: someone with push access could upload a synthetic `tested-tree-<tree>` artifact from a pull request that changes `delivery.yml`. Keep branch protection on `main`, with `Check` required.

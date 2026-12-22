@@ -2,28 +2,29 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 
-const workflowsDir = new URL("../.github/workflows/", import.meta.url);
-const workflowFiles = readdirSync(workflowsDir).filter((f) => f.endsWith(".yml")).sort();
+const root = new URL("../", import.meta.url);
+const read = (path) => readFileSync(new URL(path, root), "utf8");
+const workflowFiles = readdirSync(new URL(".github/workflows/", root)).filter((f) => f.endsWith(".yml")).map((f) => `.github/workflows/${f}`);
+const actionFiles = readdirSync(new URL("actions/", root)).map((name) => `actions/${name}/action.yml`);
+const files = [...workflowFiles, ...actionFiles].sort();
 
-test("all reusable workflows exist", () => {
-  for (const name of ["reuse-tested-tree.yml", "indexnow-sync.yml", "publish-ghcr-manifest.yml"]) {
-    assert.ok(workflowFiles.includes(name), `Missing required workflow: ${name}`);
-  }
+test("the shared pieces exist", () => {
+  assert.deepEqual(actionFiles.sort(), ["actions/after-release/action.yml", "actions/record-tested-tree/action.yml", "actions/start-check/action.yml"]);
+  assert.ok(workflowFiles.includes(".github/workflows/publish-ghcr-manifest.yml"));
 });
 
-test("every uses: reference is pinned to a full 40-char commit SHA", () => {
-  for (const file of workflowFiles) {
-    const content = readFileSync(new URL(file, workflowsDir), "utf8");
-    const matches = [...content.matchAll(/^\s*-?\s*uses:\s*([^\s#]+)/gm)];
-    for (const [, ref] of matches) {
+test("every uses: reference is pinned to a full 40-char commit SHA, with its version in a comment", () => {
+  for (const file of files) {
+    for (const [line, ref] of read(file).matchAll(/^\s*-?\s*uses:\s*([^\s#]+).*$/gm)) {
       assert.match(ref, /@[0-9a-f]{40}$/, `${file}: unpinned action reference ${ref}`);
+      assert.match(line, / # v\d+/, `${file}: missing version comment on ${ref}`);
     }
   }
 });
 
 test("no workflow interpolates any expression directly inside run: shell blocks", () => {
-  for (const file of workflowFiles) {
-    const content = readFileSync(new URL(file, workflowsDir), "utf8");
+  for (const file of files) {
+    const content = read(file);
     const lines = content.split("\n");
     let inRun = false;
     let runIndent = 0;
@@ -51,52 +52,73 @@ test("no workflow interpolates any expression directly inside run: shell blocks"
   }
 });
 
-test("publish-ghcr-manifest enforces read-only gate, called job id publish, 3-step contract ordering, late superseded check, and accurate outcome status", () => {
-  const pub = readFileSync(new URL("publish-ghcr-manifest.yml", workflowsDir), "utf8");
-  assert.match(pub, /^  gate:\n/m, "missing separate read-only gate job");
-  assert.match(pub, /^  publish:\n    name: Publish qualified image\n    needs: gate\n/m, "called job id must stay publish and depend on gate");
+test("every job has a timeout, and no step hides a failure", () => {
+  for (const file of workflowFiles) {
+    const content = read(file);
+    const jobs = content.slice(content.indexOf("\njobs:\n")).match(/^  [a-z][\w-]*:$/gm) ?? [];
+    assert.ok(jobs.length > 0, file);
+    assert.equal((content.match(/^    timeout-minutes: \d+$/gm) ?? []).length, jobs.length, `${file}: a job has no timeout`);
+  }
+  for (const file of files) assert.doesNotMatch(read(file), /continue-on-error/, file);
+});
+
+test("publish-ghcr-manifest authorizes first, keeps job id publish, orders the contract and reports an accurate status", () => {
+  const pub = read(".github/workflows/publish-ghcr-manifest.yml");
+  assert.match(pub, /^jobs:\n  publish:\n    name: Publish qualified image\n/m, "called job id must stay publish");
+  assert.match(pub, /group: \$\{\{ inputs\.concurrency_group \}\}\n\s+cancel-in-progress: false\n(\s+#.*\n)?\s+queue: max\n/, "a late superseded run must not cancel the current one");
   assert.match(pub, /check_result:/, "must require check_result input");
-  assert.match(pub, /JOB_STATUS: \$\{\{ job\.status \}\}/, "outcome step must inspect job.status");
-  assert.match(pub, /status=failed/, "outcome step must emit failed on job failure");
+  const steps = pub.slice(pub.indexOf("    steps:")).split(/^      - /m).slice(1);
+  assert.match(steps[0], /id: gate\n/, "authorization must be the first step");
+  for (const guard of ['"$CHECK_RESULT" != "success"', '"$REF_NAME" != "refs/heads/main"', '"$AUTO_PUBLISH" != "1"', '"$PUBLISH_ONLY" != "true"', "git/ref/heads/main"]) {
+    assert.ok(steps[0].includes(guard), guard);
+  }
+  for (const step of steps.slice(1, -1)) {
+    assert.match(step, /if: steps\.gate\.outputs\.proceed == 'true'/, `unguarded step: ${step.split("\n")[0]}`);
+  }
+  const lookup = steps.findIndex((step) => step.includes('"$MANIFEST_SCRIPT" lookup'));
+  for (const step of steps.slice(lookup + 1, -1)) {
+    assert.match(step, /steps\.existing\.outputs\.superseded != 'true'/, `runs after a superseded lookup: ${step.split("\n")[0]}`);
+  }
+
+  const order = [
+    "name: Build and publish the candidate",
+    'node -- "$SMOKE_SCRIPT"',
+    "id: current_main_late",
+    'node -- "$MANIFEST_SCRIPT" prepare',
+    'node -- "$CONTRACT_SCRIPT" create --output release-contract.json',
+    "name: Store the release contract",
+    'node -- "$MANIFEST_SCRIPT" advance',
+    "id: outcome",
+  ].map((marker) => pub.indexOf(marker));
+  assert.ok(order[0] > 0);
+  assert.deepEqual(order, [...order].sort((x, y) => x - y), "build, smoke, late main check, prepare, create, upload, advance, outcome");
+  for (const step of steps.slice(steps.findIndex((s) => s.includes("id: release")), -1)) {
+    assert.match(step, /steps\.current_main_late\.outputs\.superseded != 'true'/);
+  }
+
   assert.match(pub, /Rollback requires a previously qualified image/, "must refuse rollback rebuild");
-
-  const gateIdx = pub.indexOf("  gate:");
-  const publishIdx = pub.indexOf("  publish:");
-  const buildIdx = pub.indexOf("name: Build and publish the candidate");
-  const lateCheckIdx = pub.indexOf("id: current_main_late");
-  const prepareIdx = pub.indexOf("node -- \"$MANIFEST_SCRIPT\" prepare");
-  const createIdx = pub.indexOf("node -- \"$CONTRACT_SCRIPT\" create --output release-contract.json");
-  const uploadIdx = pub.indexOf("name: Store the release contract");
-  const advanceIdx = pub.indexOf("node -- \"$MANIFEST_SCRIPT\" advance");
-
-  assert.ok(gateIdx > 0 && publishIdx > gateIdx, "gate must precede publish");
-  assert.ok(buildIdx > publishIdx, "Docker build must be in publish");
-  assert.ok(lateCheckIdx > buildIdx, "late superseded check must follow Docker build");
-  assert.ok(prepareIdx > lateCheckIdx, "prepare must follow late superseded check");
-  assert.ok(createIdx > prepareIdx, "contract create must follow prepare");
-  assert.ok(uploadIdx > createIdx, "contract upload must follow create");
-  assert.ok(advanceIdx > uploadIdx, "production ref advance must follow contract upload");
-
-  const buildArgsIdx = pub.indexOf("${{ inputs.build_args }}");
-  const sourceCommitIdx = pub.indexOf("SOURCE_COMMIT=${{ env.RELEASE_SHA }}");
-  assert.ok(sourceCommitIdx > buildArgsIdx, "SOURCE_COMMIT must follow inputs.build_args");
+  assert.match(steps.at(-1), /if \[ "\$JOB_STATUS" != "success" \]; then\n\s+status=failed/, "a failed job is never reported as published");
+  assert.ok(pub.indexOf("SOURCE_COMMIT=${{ env.RELEASE_SHA }}") > pub.indexOf("${{ inputs.build_args }}"), "SOURCE_COMMIT must follow inputs.build_args");
+  assert.doesNotMatch(pub.slice(pub.indexOf("build-args: |"), pub.indexOf("          secrets:")), /secrets\./, "no secret in build arguments");
 });
 
-test("indexnow-sync enforces main-only non-PR notify gate and health wait before submit", () => {
-  const idx = readFileSync(new URL("indexnow-sync.yml", workflowsDir), "utf8");
-  assert.match(idx, /inputs\.run_notify && github\.event_name != 'pull_request' && github\.ref == 'refs\/heads\/main'/);
-  const waitIdx = idx.indexOf("id: wait_health");
-  const submitIdx = idx.indexOf("id: submit");
-  assert.ok(waitIdx > 0 && submitIdx > waitIdx, "submit must follow wait_health");
-  assert.match(idx, /steps\.wait_health\.outputs\.ready == 'true'/);
-  assert.match(idx, /__\$\{\{ inputs\.site \}\}__/);
+test("start-check skips on a lookup answer only, and prepares nothing after a skip", () => {
+  const action = read("actions/start-check/action.yml");
+  assert.match(action, /if: inputs\.lookup == 'true' && \(github\.event_name == 'push' \|\| github\.event_name == 'workflow_dispatch'\)/);
+  const steps = action.slice(action.indexOf("  steps:")).split(/^    - /m).slice(2);
+  assert.equal(steps.length, 5);
+  for (const step of steps) assert.match(step, /steps\.lookup\.outputs\.skip != 'true'/, step.split("\n")[0]);
+  assert.match(action, /persist-credentials: false/);
+  assert.match(action, /\n  skip:\n.*\n    value: \$\{\{ steps\.lookup\.outputs\.skip == 'true' \}\}\n/, "only a tree or a release that was tested may skip the suite");
 });
 
-test("reuse-tested-tree supports push/workflow_dispatch, rollback check, and fails closed with lookup-error warning", () => {
-  const reuse = readFileSync(new URL("reuse-tested-tree.yml", workflowsDir), "utf8");
-  assert.match(reuse, /TARGET_SHA: \$\{\{ inputs\.commit \|\| github\.sha \}\}/);
-  assert.match(reuse, /contents\/releases\/\$TARGET_SHA\.json\?ref=\$PRODUCTION_REF/);
-  assert.match(reuse, /\.event == "pull_request" and \.path == \$wf and \.conclusion == "success"/);
-  assert.match(reuse, /reason=lookup-error/);
-  assert.match(reuse, /skip=false/);
+test("after-release waits, purges, then submits, from main only", () => {
+  const action = read("actions/after-release/action.yml");
+  const steps = action.slice(action.indexOf("  steps:")).split(/^    - /m).slice(1);
+  assert.match(steps[0], /inputs\.check_only != 'true' && github\.ref != 'refs\/heads\/main'[\s\S]*exit 1/);
+  const order = ["wait-for-release.sh", 'purge.sh"\n\n', "cache/restore@", "scripts/indexnow-sync.mjs; then", "cache/save@"].map((marker) => action.indexOf(marker));
+  assert.ok(order[0] > 0);
+  assert.deepEqual(order, [...order].sort((x, y) => x - y));
+  for (const step of steps.slice(1)) assert.match(step, /inputs\.check_only (!=|==) 'true'/, step.split("\n")[0]);
+  assert.match(action, /restore-keys: \|\n\s+indexnow-v1__\$\{\{ inputs\.site \}\}__\n\s+indexnow-v1-\$\{\{ inputs\.site \}\}-/, "existing IndexNow state must survive the migration");
 });

@@ -1,0 +1,26 @@
+name: Record tested tree
+description: >-
+  Last step of Check in a pull request: records the Git tree that passed, so that main does not verify
+  it again. Never call it when start-check answered skip=true.
+
+inputs:
+  tree:
+    description: Tree reported by start-check
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        TREE: ${{ inputs.tree }}
+      run: |
+        [[ "$TREE" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid tree '$TREE'"; exit 1; }
+        echo "$TREE" > "$RUNNER_TEMP/tested-tree"
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: tested-tree-${{ inputs.tree }}
+        path: ${{ runner.temp }}/tested-tree
+        if-no-files-found: error
+        retention-days: 30
+        overwrite: true
