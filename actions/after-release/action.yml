@@ -1,0 +1,112 @@
+name: After release
+description: >-
+  In one job: wait until the site serves the release, purge the Cloudflare zone, prove that the page is
+  fresh, then submit the changed URLs to IndexNow.
+
+inputs:
+  site:
+    description: Site id in scripts/indexnow-sites.json
+    required: true
+  page_url:
+    description: Cached public page that proves the purge. /api/health is read on the same origin
+    required: true
+  release:
+    description: Commit SHA to wait for. Empty acts at once on the live release
+    default: ''
+  purge:
+    description: Purge the zone (set to false for the daily IndexNow catch-up)
+    default: 'true'
+  check_only:
+    description: Prove the token, the zone, the page and the health endpoint without any effect on the site
+    default: 'false'
+  cloudflare_token:
+    description: Token allowed to purge the zone
+    default: ''
+  cloudflare_zone:
+    description: Cloudflare zone id
+    default: ''
+  wait_seconds:
+    description: How long the release may take to go live
+    default: '900'
+  node_version:
+    description: Node.js version
+    default: 24.22.3
+
+runs:
+  using: composite
+  steps:
+    - name: Act from main only
+      if: inputs.check_only != 'true' && github.ref != 'refs/heads/main'
+      shell: bash
+      run: |
+        echo "::error::After release acts on production: run it from main"
+        exit 1
+
+    - name: Check the configuration
+      if: inputs.check_only == 'true'
+      shell: bash
+      env:
+        CF_TOKEN: ${{ inputs.cloudflare_token }}
+        CF_ZONE: ${{ inputs.cloudflare_zone }}
+        PAGE_URL: ${{ inputs.page_url }}
+      run: bash "$GITHUB_ACTION_PATH/purge.sh" check
+
+    - name: Wait until the site serves the release
+      if: inputs.check_only != 'true' && inputs.release != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PAGE_URL: ${{ inputs.page_url }}
+        RELEASE_SHA: ${{ inputs.release }}
+        ROLLBACK: ${{ inputs.release != github.sha }}
+        WAIT_SECONDS: ${{ inputs.wait_seconds }}
+      run: bash "$GITHUB_ACTION_PATH/wait-for-release.sh"
+
+    - name: Purge the zone and check that the page is fresh
+      if: inputs.check_only != 'true' && inputs.purge == 'true'
+      shell: bash
+      env:
+        CF_TOKEN: ${{ inputs.cloudflare_token }}
+        CF_ZONE: ${{ inputs.cloudflare_zone }}
+        PAGE_URL: ${{ inputs.page_url }}
+      run: bash "$GITHUB_ACTION_PATH/purge.sh"
+
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      if: inputs.check_only != 'true'
+      with:
+        persist-credentials: false
+
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      if: inputs.check_only != 'true'
+      with:
+        node-version: ${{ inputs.node_version }}
+
+    - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      if: inputs.check_only != 'true'
+      with:
+        path: .indexnow-state
+        key: indexnow-v1__${{ inputs.site }}__${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          indexnow-v1__${{ inputs.site }}__
+          indexnow-v1-${{ inputs.site }}-
+
+    # After a release, a refused submission is a warning: the release is live and purged, and the daily
+    # run retries and fails if the refusal lasts.
+    - name: Submit changed URLs to IndexNow
+      id: submit
+      if: inputs.check_only != 'true'
+      shell: bash
+      env:
+        INDEXNOW_SITE: ${{ inputs.site }}
+        RELEASE_SHA: ${{ inputs.release }}
+      run: |
+        if ! node scripts/indexnow-sync.mjs; then
+          [ -n "$RELEASE_SHA" ] || exit 1
+          echo "::warning::IndexNow submission failed; the daily run retries"
+        fi
+
+    - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      if: inputs.check_only != 'true' && steps.submit.outputs.accepted == 'true'
+      with:
+        path: .indexnow-state
+        key: indexnow-v1__${{ inputs.site }}__${{ github.run_id }}-${{ github.run_attempt }}

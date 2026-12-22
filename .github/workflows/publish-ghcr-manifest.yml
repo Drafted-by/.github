@@ -85,10 +85,14 @@ on:
         required: false
         default: "ubuntu-24.04"
         type: string
+    secrets:
+      sentry_auth_token:
+        description: "Optional token mounted as the SENTRY_AUTH_TOKEN build secret, never a build-arg"
+        required: false
     outputs:
       status:
-        description: "Outcome: published, superseded, held, or failed"
-        value: ${{ jobs.publish.outputs.status || jobs.gate.outputs.status || 'failed' }}
+        description: "Outcome: published, superseded (newer main, or nothing to deploy), held, or failed"
+        value: ${{ jobs.publish.outputs.status || 'failed' }}
       digest:
         description: "Published or reused image digest"
         value: ${{ jobs.publish.outputs.digest }}
@@ -100,17 +104,20 @@ permissions:
   contents: read
 
 jobs:
-  # Read-only gate runs outside the publisher concurrency group so held or superseded pushes
-  # never cancel a pending manual publish or rollback and never receive write tokens.
-  gate:
-    name: Authorize publish
+  publish:
+    name: Publish qualified image
     runs-on: ${{ inputs.runs_on }}
-    timeout-minutes: 5
+    timeout-minutes: 30
     permissions:
-      contents: read
+      contents: write
+      packages: write
+    concurrency:
+      group: ${{ inputs.concurrency_group }}
+      cancel-in-progress: false
     outputs:
-      proceed: ${{ steps.gate.outputs.proceed }}
-      status: ${{ steps.gate.outputs.status }}
+      status: ${{ steps.outcome.outputs.status }}
+      digest: ${{ steps.existing.outputs.digest || steps.image.outputs.digest }}
+      manifest_sha: ${{ steps.release.outputs.commit }}
     env:
       RELEASE_SHA: ${{ inputs.commit || github.sha }}
       ROLLBACK: ${{ inputs.commit != '' }}
@@ -214,51 +221,18 @@ jobs:
           echo "proceed=true" >> "$GITHUB_OUTPUT"
           echo "status=authorized" >> "$GITHUB_OUTPUT"
 
-  publish:
-    name: Publish qualified image
-    needs: gate
-    if: ${{ !cancelled() && needs.gate.outputs.proceed == 'true' }}
-    runs-on: ${{ inputs.runs_on }}
-    timeout-minutes: 30
-    permissions:
-      contents: write
-      packages: write
-    concurrency:
-      group: ${{ inputs.concurrency_group }}
-      cancel-in-progress: false
-    outputs:
-      status: ${{ steps.outcome.outputs.status }}
-      digest: ${{ steps.existing.outputs.digest || steps.image.outputs.digest }}
-      manifest_sha: ${{ steps.release.outputs.commit }}
-    env:
-      RELEASE_SHA: ${{ inputs.commit || github.sha }}
-      ROLLBACK: ${{ inputs.commit != '' }}
-    steps:
-      - name: Check if main moved ahead before build
-        id: current_main
-        if: env.ROLLBACK != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          head_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
-          if [ "$head_sha" != "$RELEASE_SHA" ]; then
-            echo "::notice::Superseded: main HEAD is $head_sha (target was $RELEASE_SHA); skipping build and publish."
-            echo "superseded=true" >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: steps.current_main.outputs.superseded != 'true'
+        if: steps.gate.outputs.proceed == 'true'
         with:
           persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        if: steps.current_main.outputs.superseded != 'true'
+        if: steps.gate.outputs.proceed == 'true'
         with:
           node-version: ${{ inputs.node_version }}
 
       - name: Verify reviewed public build configuration
-        if: steps.current_main.outputs.superseded != 'true' && inputs.verify_build_env_script != ''
+        if: steps.gate.outputs.proceed == 'true' && inputs.verify_build_env_script != ''
         env:
           BUILD_ARGS: ${{ inputs.build_args }}
           VERIFY_SCRIPT: ${{ inputs.verify_build_env_script }}
@@ -267,7 +241,7 @@ jobs:
           node -- "$VERIFY_SCRIPT"
 
       - name: Require private repository and package before publishing
-        if: steps.current_main.outputs.superseded != 'true' && inputs.check_private_script != ''
+        if: steps.gate.outputs.proceed == 'true' && inputs.check_private_script != ''
         env:
           GH_TOKEN: ${{ github.token }}
           CHECK_PRIVATE_SCRIPT: ${{ inputs.check_private_script }}
@@ -277,7 +251,7 @@ jobs:
 
       - name: Find an already qualified image
         id: existing
-        if: steps.current_main.outputs.superseded != 'true'
+        if: steps.gate.outputs.proceed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           MANIFEST_SCRIPT: ${{ inputs.manifest_script }}
@@ -286,13 +260,13 @@ jobs:
           node -- "$MANIFEST_SCRIPT" lookup
 
       - name: Refuse rebuilding on rollback without a previously qualified digest
-        if: steps.current_main.outputs.superseded != 'true' && env.ROLLBACK == 'true' && steps.existing.outputs.digest == ''
+        if: steps.gate.outputs.proceed == 'true' && steps.existing.outputs.superseded != 'true' && env.ROLLBACK == 'true' && steps.existing.outputs.digest == ''
         run: |
           echo "::error::Rollback requires a previously qualified image; rebuilding old code is forbidden" >&2
           exit 1
 
       - name: Check out the requested source
-        if: steps.current_main.outputs.superseded != 'true'
+        if: steps.gate.outputs.proceed == 'true' && steps.existing.outputs.superseded != 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.RELEASE_SHA }}
@@ -300,18 +274,18 @@ jobs:
           persist-credentials: false
 
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        if: steps.current_main.outputs.superseded != 'true'
+        if: steps.gate.outputs.proceed == 'true' && steps.existing.outputs.superseded != 'true'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-        if: steps.current_main.outputs.superseded != 'true' && steps.existing.outputs.digest == ''
+        if: steps.gate.outputs.proceed == 'true' && steps.existing.outputs.superseded != 'true' && steps.existing.outputs.digest == ''
 
       - name: Build and publish the candidate
         id: image
-        if: steps.current_main.outputs.superseded != 'true' && steps.existing.outputs.digest == ''
+        if: steps.gate.outputs.proceed == 'true' && steps.existing.outputs.superseded != 'true' && steps.existing.outputs.digest == ''
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: ${{ inputs.docker_context == '.' && 'source' || format('source/{0}', inputs.docker_context) }}
@@ -323,11 +297,12 @@ jobs:
           build-args: |
             ${{ inputs.build_args }}
             SOURCE_COMMIT=${{ env.RELEASE_SHA }}
+          secrets: ${{ secrets.sentry_auth_token != '' && format('SENTRY_AUTH_TOKEN={0}', secrets.sentry_auth_token) || '' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Verify private package visibility
-        if: steps.current_main.outputs.superseded != 'true' && inputs.check_private_script != ''
+        if: steps.gate.outputs.proceed == 'true' && steps.existing.outputs.superseded != 'true' && inputs.check_private_script != ''
         env:
           GH_TOKEN: ${{ github.token }}
           CHECK_PRIVATE_SCRIPT: ${{ inputs.check_private_script }}
@@ -336,7 +311,7 @@ jobs:
           node -- "$CHECK_PRIVATE_SCRIPT" after
 
       - name: Test the exact registry image without production secrets
-        if: steps.current_main.outputs.superseded != 'true'
+        if: steps.gate.outputs.proceed == 'true' && steps.existing.outputs.superseded != 'true'
         env:
           IMAGE_REF: ${{ inputs.image_repo }}@${{ steps.existing.outputs.digest || steps.image.outputs.digest }}
           SMOKE_SCRIPT: ${{ inputs.smoke_script }}
@@ -346,7 +321,7 @@ jobs:
 
       - name: Check if main moved ahead during build and smoke
         id: current_main_late
-        if: steps.current_main.outputs.superseded != 'true' && env.ROLLBACK != 'true'
+        if: steps.gate.outputs.proceed == 'true' && steps.existing.outputs.superseded != 'true' && env.ROLLBACK != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -363,7 +338,7 @@ jobs:
       # 3) advance: atomically advance refs/heads/production only after artifact upload succeeds
       - name: Prepare the qualified production manifest
         id: release
-        if: steps.current_main.outputs.superseded != 'true' && steps.current_main_late.outputs.superseded != 'true'
+        if: steps.gate.outputs.proceed == 'true' && steps.existing.outputs.superseded != 'true' && steps.current_main_late.outputs.superseded != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           IMAGE_DIGEST: ${{ steps.existing.outputs.digest || steps.image.outputs.digest }}
@@ -373,7 +348,7 @@ jobs:
           node -- "$MANIFEST_SCRIPT" prepare
 
       - name: Create the verifiable release contract
-        if: steps.current_main.outputs.superseded != 'true' && steps.current_main_late.outputs.superseded != 'true'
+        if: steps.gate.outputs.proceed == 'true' && steps.existing.outputs.superseded != 'true' && steps.current_main_late.outputs.superseded != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           IMAGE_DIGEST: ${{ steps.existing.outputs.digest || steps.image.outputs.digest }}
@@ -384,7 +359,7 @@ jobs:
           node -- "$CONTRACT_SCRIPT" create --output release-contract.json
 
       - name: Store the release contract
-        if: steps.current_main.outputs.superseded != 'true' && steps.current_main_late.outputs.superseded != 'true'
+        if: steps.gate.outputs.proceed == 'true' && steps.existing.outputs.superseded != 'true' && steps.current_main_late.outputs.superseded != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-contract-${{ github.run_id }}-${{ github.run_attempt }}
@@ -394,7 +369,7 @@ jobs:
 
       - name: Advance production ref to the verified manifest
         id: advance
-        if: steps.current_main.outputs.superseded != 'true' && steps.current_main_late.outputs.superseded != 'true' && steps.release.outputs.unchanged != 'true'
+        if: steps.gate.outputs.proceed == 'true' && steps.existing.outputs.superseded != 'true' && steps.current_main_late.outputs.superseded != 'true' && steps.release.outputs.unchanged != 'true' && steps.release.outputs.advance != 'false'
         env:
           GH_TOKEN: ${{ github.token }}
           IMAGE_DIGEST: ${{ steps.existing.outputs.digest || steps.image.outputs.digest }}
@@ -409,18 +384,22 @@ jobs:
         if: ${{ always() && !cancelled() }}
         env:
           JOB_STATUS: ${{ job.status }}
-          SUPERSEDED_EARLY: ${{ steps.current_main.outputs.superseded }}
-          SUPERSEDED_LATE: ${{ steps.current_main_late.outputs.superseded }}
+          GATE_STATUS: ${{ steps.gate.outputs.status }}
+          SUPERSEDED: ${{ steps.existing.outputs.superseded == 'true' || steps.current_main_late.outputs.superseded == 'true' }}
           ADVANCE_OUTCOME: ${{ steps.advance.outcome }}
-          UNCHANGED: ${{ steps.release.outputs.unchanged }}
+          UNCHANGED: ${{ steps.release.outputs.unchanged == 'true' || steps.release.outputs.advance == 'false' }}
         run: |
           set -euo pipefail
-          if [ "$SUPERSEDED_EARLY" = "true" ] || [ "$SUPERSEDED_LATE" = "true" ]; then
-            echo "status=superseded" >> "$GITHUB_OUTPUT"
-          elif [ "$JOB_STATUS" != "success" ]; then
-            echo "status=failed" >> "$GITHUB_OUTPUT"
+          if [ "$JOB_STATUS" != "success" ]; then
+            status=failed
+          elif [ "$GATE_STATUS" != "authorized" ]; then
+            status="${GATE_STATUS:-failed}"
+          elif [ "$SUPERSEDED" = "true" ]; then
+            status=superseded
           elif [ "$ADVANCE_OUTCOME" = "success" ] || [ "$UNCHANGED" = "true" ]; then
-            echo "status=published" >> "$GITHUB_OUTPUT"
+            status=published
           else
-            echo "status=failed" >> "$GITHUB_OUTPUT"
+            status=failed
           fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          echo "Release \`$RELEASE_SHA\`: $status" >> "$GITHUB_STEP_SUMMARY"
