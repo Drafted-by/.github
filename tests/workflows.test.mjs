@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const root = new URL("../", import.meta.url);
 const read = (path) => readFileSync(new URL(path, root), "utf8");
@@ -98,6 +101,26 @@ test("publish-ghcr-manifest authorizes first, keeps job id publish, orders the c
 
   assert.match(pub, /Rollback requires a previously qualified image/, "must refuse rollback rebuild");
   assert.match(steps.at(-1), /if \[ "\$JOB_STATUS" != "success" \]; then\n\s+status=failed/, "a failed job is never reported as published");
+  const outcome = steps.at(-1).slice(steps.at(-1).indexOf("run: |\n") + 7).replace(/^ {10}/gm, "");
+  const report = (event, env) => {
+    const dir = mkdtempSync(join(tmpdir(), "outcome-"));
+    try {
+      const run = spawnSync("bash", ["-c", outcome], {
+        encoding: "utf8",
+        env: { PATH: process.env.PATH, RELEASE_SHA: "a".repeat(40), GITHUB_EVENT_NAME: event, GITHUB_OUTPUT: join(dir, "out"), GITHUB_STEP_SUMMARY: join(dir, "summary"), JOB_STATUS: "success", GATE_STATUS: "authorized", SUPERSEDED: "false", ADVANCE_OUTCOME: "skipped", UNCHANGED: "false", ...env },
+      });
+      return [run.status, readFileSync(join(dir, "out"), "utf8").trim()];
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  for (const overtaken of [{ GATE_STATUS: "superseded" }, { SUPERSEDED: "true" }]) {
+    assert.deepEqual(report("push", overtaken), [0, "status=superseded"], "the newer push publishes itself");
+    assert.deepEqual(report("workflow_dispatch", overtaken), [1, "status=superseded"], "nothing else would publish");
+  }
+  assert.deepEqual(report("workflow_dispatch", { ADVANCE_OUTCOME: "success" }), [0, "status=published"]);
+  assert.deepEqual(report("workflow_dispatch", { UNCHANGED: "true" }), [0, "status=published"]);
+  assert.deepEqual(report("workflow_dispatch", { GATE_STATUS: "held" }), [0, "status=held"]);
   assert.ok(pub.indexOf("SOURCE_COMMIT=${{ env.RELEASE_SHA }}") > pub.indexOf("${{ inputs.build_args }}"), "SOURCE_COMMIT must follow inputs.build_args");
   assert.doesNotMatch(pub.slice(pub.indexOf("build-args: |"), pub.indexOf("          secrets:")), /secrets\./, "no secret in build arguments");
 });

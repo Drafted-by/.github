@@ -405,3 +405,8 @@ jobs:
           fi
           echo "status=$status" >> "$GITHUB_OUTPUT"
           echo "Release \`$RELEASE_SHA\`: $status" >> "$GITHUB_STEP_SUMMARY"
+          # After a push, the newer commit publishes itself. After a dispatch, nobody would.
+          if [ "$status" = "superseded" ] && [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "::error::A newer main commit overtook this run: $RELEASE_SHA was not published. Dispatch it again."
+            exit 1
+          fi
