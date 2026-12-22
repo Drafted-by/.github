@@ -122,59 +122,35 @@ test("a rollback needs the qualified record of this source and image", () => {
   assert.equal(lookup({ ...testedRoutes(), [`compare/${SHA}...main`]: { status: "ahead" } }, env).output.skip, "false");
 });
 
-// A repository with a main branch and a pull request merge commit, as actions/checkout leaves it.
-function repository(changes, base = { "src/app.ts": "one", "docs/a.md": "a" }) {
+// Runs describe-source.sh in a repository whose origin/main is the first commit and HEAD the last one.
+function describe(event, commits) {
   const dir = mkdtempSync(join(tmpdir(), "repo-"));
-  const git = (...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: dir, encoding: "utf8" }).trim();
-  const write = (files) => {
-    for (const [path, content] of Object.entries(files)) {
-      execFileSync("mkdir", ["-p", join(dir, path, "..")]);
-      if (content === null) rmSync(join(dir, path)); else writeFileSync(join(dir, path), content);
-    }
-    git("add", "-A");
-  };
-  git("init", "-q", "-b", "main");
-  write(base); git("commit", "-qm", "base");
-  git("update-ref", "refs/remotes/origin/main", "HEAD");
-  git("checkout", "-q", "-b", "pr");
-  write(changes); git("commit", "-qm", "change");
-  git("checkout", "-q", "main"); git("merge", "-q", "--no-ff", "-m", "merge", "pr");
-  return { dir, git };
-}
-function describe(changes, env = {}) {
-  const { dir, git } = repository(changes);
   try {
-    const result = run("start-check/describe-source.sh", {
-      cwd: dir, env: { GITHUB_EVENT_NAME: "pull_request", DOCS_ONLY_PATTERN: "^(docs/.*|[^/]+)\\.md$", ...env },
-    });
-    return { ...result, tree: git("rev-parse", "HEAD^{tree}") };
+    const git = (...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: dir, encoding: "utf8" }).trim();
+    git("init", "-q", "-b", "main");
+    for (let i = 0; i < commits; i++) {
+      writeFileSync(join(dir, "app.ts"), `${i}`);
+      git("add", "-A"); git("commit", "-qm", `commit ${i}`);
+      if (i === 0) git("update-ref", "refs/remotes/origin/main", "HEAD");
+    }
+    return { ...run("start-check/describe-source.sh", { cwd: dir, env: { GITHUB_EVENT_NAME: event } }), tree: git("rev-parse", "HEAD^{tree}") };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
-test("only a pull request made of documentation skips the suite", () => {
-  const docs = describe({ "docs/a.md": "b", "README.md": "x" });
-  assert.deepEqual(docs.output, { tree: docs.tree, docs_only: "true" });
-  for (const [name, changes, env] of [
-    ["code", { "src/app.ts": "two" }],
-    ["mixed", { "docs/a.md": "b", "src/app.ts": "two" }],
-    ["nested markdown is content", { "content/post.md": "x" }],
-    ["code moved into docs", { "src/app.ts": null, "docs/app.md": "one" }],
-    ["non-Markdown file under docs", { "docs/tool.mjs": "x" }],
-    ["shortcut disabled", { "docs/a.md": "b" }, { DOCS_ONLY_PATTERN: "" }],
-    ["invalid pattern", { "docs/a.md": "b" }, { DOCS_ONLY_PATTERN: "(" }],
-  ]) {
-    const { status, output, tree } = describe(changes, env);
-    assert.equal(status, 0, name);
-    assert.deepEqual(output, { tree }, name);
-  }
-});
-
 test("outside pull requests, a commit that is not on main is refused", () => {
-  const outside = describe({ "src/app.ts": "two" }, { GITHUB_EVENT_NAME: "push" });
-  assert.equal(outside.status, 1);
-  assert.match(outside.log, /does not belong to main/);
+  for (const [event, commits] of [["push", 1], ["workflow_dispatch", 1], ["pull_request", 2]]) {
+    const { status, output, tree } = describe(event, commits);
+    assert.equal(status, 0, event);
+    assert.deepEqual(output, { tree }, event);
+  }
+  for (const event of ["push", "workflow_dispatch"]) {
+    const { status, output, log } = describe(event, 2);
+    assert.equal(status, 1, event);
+    assert.deepEqual(output, {}, event);
+    assert.match(log, /does not belong to main/);
+  }
 });
 
 // curl stub for /api/health: serves one release per call, then repeats the last one.

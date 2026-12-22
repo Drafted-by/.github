@@ -6,10 +6,10 @@ SHA-pinned composite actions and one reusable workflow shared by the private `Dr
 
 | Piece | Purpose | Guarantees |
 | --- | --- | --- |
-| `actions/start-check` | First step of `Check`. On `push` and `workflow_dispatch`, looks for proof that this exact Git tree already passed a pull request run (`tested-tree-<tree>` artifact), or that a rollback target is a qualified release. Otherwise checks out, proves that the commit is on `main`, installs pnpm, Node.js and the dependencies. | Any doubt, unknown tree or API failure answers `skip=false`: everything runs. A pull request that only touches root or `docs/` Markdown is green without the suite; its tree is not recorded, so `main` verifies it in full before any publication. |
+| `actions/start-check` | First step of `Check`. On `push` and `workflow_dispatch`, looks for proof that this exact Git tree already passed a pull request run (`tested-tree-<tree>` artifact), or that a rollback target is a qualified release. Otherwise checks out, proves that the commit is on `main`, installs pnpm, Node.js and the dependencies. | Any doubt, unknown tree or API failure answers `skip=false`: everything runs. |
 | `actions/record-tested-tree` | Last step of `Check` in a pull request. | Records the tree for 30 days. |
-| `actions/after-release` | One job after a publication: wait until the site serves the release, purge the Cloudflare zone, prove that the page is fresh, submit changed URLs to IndexNow. | Fails when the release never goes live, or when the purge is refused or without effect. Ends at once when a newer release replaced this one. `check_only` proves the token, zone, health endpoint and page without touching the cache. |
-| `.github/workflows/publish-ghcr-manifest.yml` | One job: authorize → immutable GHCR image → private package check → smoke of the exact digest → `prepare` → release contract → `advance` `production`. | The first step enforces `check_result`, `main`, the `AUTO_PUBLISH` HOLD and the current `main` HEAD. Never rebuilds on rollback. `production` never moves before the contract is uploaded. `status` is `published`, `superseded`, `held` or `failed`. |
+| `actions/after-release` | One job after a publication: wait until the site serves the release, purge the Cloudflare zone, prove that the page is fresh, submit changed URLs to IndexNow. | Fails when the release never goes live, or when the purge is refused or without effect. When a newer release is already live, it stops waiting and purges at once; the newer release purges again in its own run. `check_only` proves the token, zone, health endpoint and page without touching the cache. |
+| `.github/workflows/publish-ghcr-manifest.yml` | One job: authorize → immutable GHCR image → private package check → smoke of the exact digest → `prepare` → release contract → `advance` `production`. | The first step enforces `check_result`, `main`, the `AUTO_PUBLISH` HOLD and the current `main` HEAD. Waiting publications queue in order (`queue: max`), so a late superseded run never cancels the current one. Never rebuilds on rollback. `production` never moves before the contract is uploaded. `status` is `published`, `superseded`, `held` or `failed`. |
 
 Pin every reference to a **full commit SHA of `main`**, with the version in a comment. This repository has no branch protection: never use `@main`.
 
@@ -105,6 +105,7 @@ jobs:
     concurrency:
       group: after-release-${{ github.event_name }}
       cancel-in-progress: false
+      queue: max # a cancelled run would make its release contract unusable
     steps:
       - uses: Drafted-by/.github/actions/after-release@<sha> # v2
         with:
@@ -117,7 +118,9 @@ jobs:
           cloudflare_zone: ${{ vars.CLOUDFLARE_ZONE_ID }}
 ```
 
-Call it from `delivery.yml` only when publishing is enough to deploy (the NAS poller watches `production`). When an operator deploys after `Delivery` has finished, add an optional `release` input to `workflow_dispatch` and dispatch it after the deployment, instead of keeping a runner waiting.
+actionlint 1.7.12 does not know `queue` yet: copy `.github/actionlint.yaml`, which ignores that message only, and delete it once actionlint supports the key.
+
+Call it from `delivery.yml` only when publishing is enough to deploy (the NAS poller watches `production`). When an operator deploys after `Delivery` has finished, start it on `workflow_run` instead, with the published source SHA as `release` and `wait_seconds: 1800`: the purge stays automatic, the wait stays bounded, and the run fails when the release never goes live.
 
 ## What the repository scripts must provide
 
@@ -128,6 +131,6 @@ Call it from `delivery.yml` only when publishing is enough to deploy (the NAS po
 
 ## Rollback and HOLD
 
-`AUTO_PUBLISH=1` lets a push to `main` publish; any other value is a HOLD. Unset it before dispatching a rollback: a concurrency group keeps a single pending run, so a later push to `main` replaces a rollback that is still queued.
+`AUTO_PUBLISH=1` lets a push to `main` publish; any other value is a HOLD. Unset it before dispatching a rollback: otherwise the next push to `main` publishes `main` again.
 
 > **Residual risk of tree reuse**: someone with push access could upload a synthetic `tested-tree-<tree>` artifact from a pull request that changes `delivery.yml`. Keep branch protection on `main`, with `Check` required.

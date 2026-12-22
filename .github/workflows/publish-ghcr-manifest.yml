@@ -114,6 +114,8 @@ jobs:
     concurrency:
       group: ${{ inputs.concurrency_group }}
       cancel-in-progress: false
+      # Keep every waiting run: by default a late, already superseded run would cancel the current one.
+      queue: max
     outputs:
       status: ${{ steps.outcome.outputs.status }}
       digest: ${{ steps.existing.outputs.digest || steps.image.outputs.digest }}

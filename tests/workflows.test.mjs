@@ -65,7 +65,7 @@ test("every job has a timeout, and no step hides a failure", () => {
 test("publish-ghcr-manifest authorizes first, keeps job id publish, orders the contract and reports an accurate status", () => {
   const pub = read(".github/workflows/publish-ghcr-manifest.yml");
   assert.match(pub, /^jobs:\n  publish:\n    name: Publish qualified image\n/m, "called job id must stay publish");
-  assert.match(pub, /cancel-in-progress: false/);
+  assert.match(pub, /group: \$\{\{ inputs\.concurrency_group \}\}\n\s+cancel-in-progress: false\n(\s+#.*\n)?\s+queue: max\n/, "a late superseded run must not cancel the current one");
   assert.match(pub, /check_result:/, "must require check_result input");
   const steps = pub.slice(pub.indexOf("    steps:")).split(/^      - /m).slice(1);
   assert.match(steps[0], /id: gate\n/, "authorization must be the first step");
@@ -109,6 +109,7 @@ test("start-check skips on a lookup answer only, and prepares nothing after a sk
   assert.equal(steps.length, 5);
   for (const step of steps) assert.match(step, /steps\.lookup\.outputs\.skip != 'true'/, step.split("\n")[0]);
   assert.match(action, /persist-credentials: false/);
+  assert.match(action, /\n  skip:\n.*\n    value: \$\{\{ steps\.lookup\.outputs\.skip == 'true' \}\}\n/, "only a tree or a release that was tested may skip the suite");
 });
 
 test("after-release waits, purges, then submits, from main only", () => {

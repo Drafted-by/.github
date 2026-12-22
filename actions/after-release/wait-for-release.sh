@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Waits until the site serves RELEASE_SHA three times in a row, for WAIT_SECONDS at most.
-# Ends early, successfully, when a newer release of main went live instead.
+# Stops waiting, successfully, when a newer release of main went live instead: the caller then purges at
+# once, and the newer release purges again in its own run.
 set -euo pipefail
 
 [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::release must be a full commit SHA"; exit 1; }
@@ -31,7 +32,7 @@ while [ "$SECONDS" -lt "$deadline" ]; do
   if [ -n "$live" ] && [ "$live" != "$compared" ] && { [ "$ROLLBACK" != true ] || [ "$live" != "$first" ]; }; then
     status="$(gh api "repos/$GITHUB_REPOSITORY/compare/$RELEASE_SHA...$live" --jq .status 2>/dev/null)" || status=""
     if [ "$status" = ahead ]; then
-      echo "::notice::$health_url already serves $live, newer than $RELEASE_SHA"
+      echo "::notice::$health_url already serves $live, newer than $RELEASE_SHA: no need to wait"
       exit 0
     fi
     [ -z "$status" ] || compared="$live"
