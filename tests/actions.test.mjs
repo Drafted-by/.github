@@ -171,6 +171,16 @@ test("the wait ends when the release is served three times in a row", () => {
   assert.match(log, /https:\/\/example\.com\/api\/health serves a{40}/);
 });
 
+test("a release the caller already saw live needs one reading, and still has to be served", () => {
+  const env = { ALREADY_SERVED: "true" };
+  const routes = { [`compare/${SHA}...${OLD}`]: "behind" };
+  const { status, log } = wait([SHA, OLD], { env, routes });
+  assert.equal(status, 0, log);
+  assert.match(log, /serves a{40} \(1 in a row\)/);
+  for (const releases of [[OLD], [null]]) assert.equal(wait(releases, { env, routes }).status, 1);
+  assert.equal(wait([SHA, OLD], { routes }).status, 1, "one reading is not enough by default");
+});
+
 test("the wait fails when the release never goes live", () => {
   for (const releases of [[OLD], [null]]) {
     const { status, log } = wait(releases, { routes: { [`compare/${SHA}...${OLD}`]: "behind" } });

@@ -13,6 +13,11 @@ inputs:
   release:
     description: Commit SHA to wait for. Empty acts at once on the live release
     default: ''
+  already_served:
+    description: >-
+      Set to true only when the same job has just seen the release live and the platform removes the
+      replaced container before it starts the new one. One reading then confirms it, without the wait
+    default: 'false'
   purge:
     description: Purge the zone (set to false for the daily IndexNow catch-up)
     default: 'true'
@@ -60,6 +65,7 @@ runs:
         RELEASE_SHA: ${{ inputs.release }}
         ROLLBACK: ${{ inputs.release != github.sha }}
         WAIT_SECONDS: ${{ inputs.wait_seconds }}
+        ALREADY_SERVED: ${{ inputs.already_served }}
       run: bash "$GITHUB_ACTION_PATH/wait-for-release.sh"
 
     - name: Purge the zone and check that the page is fresh
