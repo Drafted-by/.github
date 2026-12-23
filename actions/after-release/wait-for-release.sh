@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Waits until the site serves RELEASE_SHA three times in a row, for WAIT_SECONDS at most.
+# With ALREADY_SERVED=true, one reading is enough and no old container is left to wait for.
 # Stops waiting, successfully, when a newer release of main went live instead: the caller then purges at
 # once, and the newer release purges again in its own run.
 set -euo pipefail
@@ -8,6 +9,12 @@ set -euo pipefail
 [[ "$PAGE_URL" =~ ^https://[^/]+ ]] || { echo "::error::page_url must be an HTTPS URL"; exit 1; }
 health_url="${BASH_REMATCH[0]}/api/health"
 
+needed=3
+settle=20 # let the replaced container stop, so that it cannot refill the cache
+if [ "${ALREADY_SERVED:-false}" = true ]; then
+  needed=1
+  settle=0
+fi
 deadline=$((SECONDS + WAIT_SECONDS))
 streak=0
 first=""
@@ -18,9 +25,9 @@ while [ "$SECONDS" -lt "$deadline" ]; do
   [[ "$live" =~ ^[0-9a-f]{40}$ ]] || live=""
   if [ "$live" = "$RELEASE_SHA" ]; then
     streak=$((streak + 1))
-    if [ "$streak" -ge 3 ]; then
-      echo "$health_url serves $RELEASE_SHA (3 times in a row)"
-      sleep 20 # let the replaced container stop, so that it cannot refill the cache
+    if [ "$streak" -ge "$needed" ]; then
+      echo "$health_url serves $RELEASE_SHA ($needed in a row)"
+      sleep "$settle"
       exit 0
     fi
     sleep 5
