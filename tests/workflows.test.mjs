@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -74,7 +74,7 @@ const runScript = (script, env) => {
       encoding: "utf8",
       env: { PATH: process.env.PATH, RELEASE_SHA: "a".repeat(40), GITHUB_OUTPUT: join(dir, "out"), GITHUB_STEP_SUMMARY: join(dir, "summary"), ...env },
     });
-    return [run.status, readFileSync(join(dir, "out"), "utf8").trim()];
+    return [run.status, existsSync(join(dir, "out")) ? readFileSync(join(dir, "out"), "utf8").trim() : ""];
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -84,7 +84,7 @@ const publishAt = publisher.indexOf("\n  publish:\n");
 const imageJob = publisher.slice(publisher.indexOf("\n  image:\n"), publishAt);
 const publishJob = publisher.slice(publishAt);
 
-test("the job that runs repository code cannot write production, and the one that writes production runs none", () => {
+test("the job that builds and starts the image cannot write production, and the one that writes production does neither", () => {
   assert.deepEqual(publisher.slice(publisher.indexOf("\njobs:\n")).match(/^  [a-z][\w-]*:$/gm), ["  image:", "  publish:"]);
   assert.match(publisher, /^permissions:\n  contents: read\n/m);
   assert.match(imageJob, /\n    runs-on: \$\{\{ inputs\.runs_on \}\}\n[\s\S]*\n    permissions:\n      contents: read\n      packages: write\n    outputs:/);
@@ -116,9 +116,9 @@ test("the image job authorizes first, guards every step and says why it stops", 
 
   assert.match(steps.at(-1), /id: outcome\n/);
   assert.doesNotMatch(steps.at(-1), /always\(\)/, "a failed build must never be ready");
-  const outcome = (event, env) => runScript(scriptOf(steps.at(-1)), { GITHUB_EVENT_NAME: event, GATE_STATUS: "authorized", SUPERSEDED: "false", ...env });
-  assert.deepEqual(outcome("push", {}), [0, "ready=true"]);
-  assert.deepEqual(outcome("workflow_dispatch", {}), [0, "ready=true"]);
+  const outcome = (event, env) => runScript(scriptOf(steps.at(-1)), { GITHUB_EVENT_NAME: event, GITHUB_RUN_ATTEMPT: "2", GATE_STATUS: "authorized", SUPERSEDED: "false", ...env });
+  assert.deepEqual(outcome("push", {}), [0, "ready=true\nattempt=2"]);
+  assert.deepEqual(outcome("workflow_dispatch", {}), [0, "ready=true\nattempt=2"]);
   assert.deepEqual(outcome("workflow_dispatch", { GATE_STATUS: "held" }), [0, "status=held"]);
   assert.deepEqual(outcome("push", { GATE_STATUS: "" }), [0, "status=failed"]);
   for (const overtaken of [{ GATE_STATUS: "superseded" }, { SUPERSEDED: "true" }]) {
@@ -132,6 +132,8 @@ test("the publish job keeps its id, orders the contract and reports an accurate 
   assert.match(publisher.slice(0, publisher.indexOf("\njobs:\n")), /\nconcurrency:\n  group: \$\{\{ inputs\.concurrency_group \}\}\n  cancel-in-progress: false\n(  #.*\n)?  queue: max\n/, "both jobs share one queue, and a late superseded run must not cancel the current one");
   assert.match(publisher, /value: \$\{\{ jobs\.publish\.outputs\.status \|\| jobs\.image\.outputs\.status \|\| 'failed' \}\}/);
   const steps = stepsOf(publishJob);
+  const attempt = (image) => runScript(scriptOf(steps[0]), { IMAGE_ATTEMPT: image, GITHUB_RUN_ATTEMPT: "2" })[0];
+  assert.deepEqual(["2", "1", ""].map(attempt), [0, 1, 1], "a partial re-run must not skip the gate");
   const order = [
     "id: current_main_late",
     'node -- "$MANIFEST_SCRIPT" prepare',
