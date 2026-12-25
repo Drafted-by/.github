@@ -81,9 +81,14 @@ on:
         default: "scripts/release-contract.mjs"
         type: string
       runs_on:
-        description: "Runner label"
+        description: "Runner label of the job that builds and tests the image (needs Docker, never writes production)"
         required: false
         default: "ubuntu-24.04"
+        type: string
+      publish_on:
+        description: "Runner label of the job that writes production (no Docker needed); same as runs_on when empty"
+        required: false
+        default: ""
         type: string
     secrets:
       sentry_auth_token:
@@ -92,10 +97,10 @@ on:
     outputs:
       status:
         description: "Outcome: published, superseded (newer main, or nothing to deploy), held, or failed"
-        value: ${{ jobs.publish.outputs.status || 'failed' }}
+        value: ${{ jobs.publish.outputs.status || jobs.image.outputs.status || 'failed' }}
       digest:
         description: "Published or reused image digest"
-        value: ${{ jobs.publish.outputs.digest }}
+        value: ${{ jobs.image.outputs.digest }}
       manifest_sha:
         description: "Production manifest commit SHA"
         value: ${{ jobs.publish.outputs.manifest_sha }}
@@ -103,26 +108,31 @@ on:
 permissions:
   contents: read
 
+# Covers both jobs: a second run of the same commit must find the first one's digest, not build another image.
+concurrency:
+  group: ${{ inputs.concurrency_group }}
+  cancel-in-progress: false
+  # Keep every waiting run: by default a late, already superseded run would cancel the current one.
+  queue: max
+
+env:
+  RELEASE_SHA: ${{ inputs.commit || github.sha }}
+  ROLLBACK: ${{ inputs.commit != '' }}
+
 jobs:
-  publish:
-    name: Publish qualified image
+  # Runs the code of the repository (Docker build, smoke): it can push the image, never move production.
+  image:
+    name: Build and test the image
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: 30
     permissions:
-      contents: write
+      contents: read
       packages: write
-    concurrency:
-      group: ${{ inputs.concurrency_group }}
-      cancel-in-progress: false
-      # Keep every waiting run: by default a late, already superseded run would cancel the current one.
-      queue: max
     outputs:
+      ready: ${{ steps.outcome.outputs.ready }}
+      attempt: ${{ steps.outcome.outputs.attempt }}
       status: ${{ steps.outcome.outputs.status }}
       digest: ${{ steps.existing.outputs.digest || steps.image.outputs.digest }}
-      manifest_sha: ${{ steps.release.outputs.commit }}
-    env:
-      RELEASE_SHA: ${{ inputs.commit || github.sha }}
-      ROLLBACK: ${{ inputs.commit != '' }}
     steps:
       - name: Enforce Check, main-only, AUTO_PUBLISH HOLD, input validation, and current main HEAD
         id: gate
@@ -321,9 +331,67 @@ jobs:
           set -euo pipefail
           node -- "$SMOKE_SCRIPT"
 
+      # Either the next job has something to publish, or this one says why there is nothing to do.
+      - name: Record the image outcome
+        id: outcome
+        env:
+          GATE_STATUS: ${{ steps.gate.outputs.status }}
+          SUPERSEDED: ${{ steps.existing.outputs.superseded == 'true' }}
+        run: |
+          set -euo pipefail
+          if [ "$GATE_STATUS" = "authorized" ] && [ "$SUPERSEDED" != "true" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          status="${GATE_STATUS:-failed}"
+          if [ "$SUPERSEDED" = "true" ]; then status=superseded; fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          echo "Release \`$RELEASE_SHA\`: $status" >> "$GITHUB_STEP_SUMMARY"
+          # After a push, the newer commit publishes itself. After a dispatch, nobody would.
+          if [ "$status" = "superseded" ] && [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "::error::A newer main commit overtook this run: $RELEASE_SHA was not published. Dispatch it again."
+            exit 1
+          fi
+
+  # Writes production and runs no code of the image: no Docker, no registry access. Keep the job id and its name,
+  # the release contracts check both.
+  publish:
+    name: Publish qualified image
+    needs: image
+    # !cancelled(): the caller's Verify is skipped when its tree was already tested.
+    if: ${{ !cancelled() && needs.image.result == 'success' && needs.image.outputs.ready == 'true' }}
+    runs-on: ${{ inputs.publish_on || inputs.runs_on }}
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      status: ${{ steps.outcome.outputs.status }}
+      manifest_sha: ${{ steps.release.outputs.commit }}
+    env:
+      IMAGE_DIGEST: ${{ needs.image.outputs.digest }}
+    steps:
+      # "Re-run failed jobs" would keep the old authorization and ignore a HOLD set since then.
+      - name: Require an authorization of this same attempt
+        env:
+          IMAGE_ATTEMPT: ${{ needs.image.outputs.attempt }}
+        run: |
+          if [ "$IMAGE_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]; then
+            echo "::error::Authorized by attempt ${IMAGE_ATTEMPT:-unknown}, not by this one. Use Re-run all jobs."
+            exit 1
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ inputs.node_version }}
+
       - name: Check if main moved ahead during build and smoke
         id: current_main_late
-        if: steps.gate.outputs.proceed == 'true' && steps.existing.outputs.superseded != 'true' && env.ROLLBACK != 'true'
+        if: env.ROLLBACK != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -340,20 +408,18 @@ jobs:
       # 3) advance: atomically advance refs/heads/production only after artifact upload succeeds
       - name: Prepare the qualified production manifest
         id: release
-        if: steps.gate.outputs.proceed == 'true' && steps.existing.outputs.superseded != 'true' && steps.current_main_late.outputs.superseded != 'true'
+        if: steps.current_main_late.outputs.superseded != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          IMAGE_DIGEST: ${{ steps.existing.outputs.digest || steps.image.outputs.digest }}
           MANIFEST_SCRIPT: ${{ inputs.manifest_script }}
         run: |
           set -euo pipefail
           node -- "$MANIFEST_SCRIPT" prepare
 
       - name: Create the verifiable release contract
-        if: steps.gate.outputs.proceed == 'true' && steps.existing.outputs.superseded != 'true' && steps.current_main_late.outputs.superseded != 'true'
+        if: steps.current_main_late.outputs.superseded != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          IMAGE_DIGEST: ${{ steps.existing.outputs.digest || steps.image.outputs.digest }}
           MANIFEST_SHA: ${{ steps.release.outputs.commit }}
           CONTRACT_SCRIPT: ${{ inputs.contract_script }}
         run: |
@@ -361,7 +427,7 @@ jobs:
           node -- "$CONTRACT_SCRIPT" create --output release-contract.json
 
       - name: Store the release contract
-        if: steps.gate.outputs.proceed == 'true' && steps.existing.outputs.superseded != 'true' && steps.current_main_late.outputs.superseded != 'true'
+        if: steps.current_main_late.outputs.superseded != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-contract-${{ github.run_id }}-${{ github.run_attempt }}
@@ -371,10 +437,9 @@ jobs:
 
       - name: Advance production ref to the verified manifest
         id: advance
-        if: steps.gate.outputs.proceed == 'true' && steps.existing.outputs.superseded != 'true' && steps.current_main_late.outputs.superseded != 'true' && steps.release.outputs.unchanged != 'true' && steps.release.outputs.advance != 'false'
+        if: steps.current_main_late.outputs.superseded != 'true' && steps.release.outputs.unchanged != 'true' && steps.release.outputs.advance != 'false'
         env:
           GH_TOKEN: ${{ github.token }}
-          IMAGE_DIGEST: ${{ steps.existing.outputs.digest || steps.image.outputs.digest }}
           MANIFEST_SHA: ${{ steps.release.outputs.commit }}
           MANIFEST_SCRIPT: ${{ inputs.manifest_script }}
         run: |
@@ -386,16 +451,13 @@ jobs:
         if: ${{ always() && !cancelled() }}
         env:
           JOB_STATUS: ${{ job.status }}
-          GATE_STATUS: ${{ steps.gate.outputs.status }}
-          SUPERSEDED: ${{ steps.existing.outputs.superseded == 'true' || steps.current_main_late.outputs.superseded == 'true' }}
+          SUPERSEDED: ${{ steps.current_main_late.outputs.superseded == 'true' }}
           ADVANCE_OUTCOME: ${{ steps.advance.outcome }}
           UNCHANGED: ${{ steps.release.outputs.unchanged == 'true' || steps.release.outputs.advance == 'false' }}
         run: |
           set -euo pipefail
           if [ "$JOB_STATUS" != "success" ]; then
             status=failed
-          elif [ "$GATE_STATUS" != "authorized" ]; then
-            status="${GATE_STATUS:-failed}"
           elif [ "$SUPERSEDED" = "true" ]; then
             status=superseded
           elif [ "$ADVANCE_OUTCOME" = "success" ] || [ "$UNCHANGED" = "true" ]; then
