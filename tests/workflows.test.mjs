@@ -63,7 +63,7 @@ test("every job has a timeout, and no step hides a failure", () => {
     assert.equal((content.match(/^    timeout-minutes: \d+$/gm) ?? []).length, jobs.length, `${file}: a job has no timeout`);
   }
   // One exception: the copy of the release contract, already recorded in Git by the step before.
-  const copy = "      - name: Copy the release contract to an artifact\n        if: steps.current_main_late.outputs.superseded != 'true'\n        continue-on-error: true\n        uses: actions/upload-artifact@";
+  const copy = "      - name: Copy the release contract to an artifact\n        if: steps.current_main_late.outputs.superseded != 'true'\n        continue-on-error: true\n        timeout-minutes: 2\n        uses: actions/upload-artifact@";
   for (const file of files) assert.doesNotMatch(read(file).replace(copy, ""), /continue-on-error/, file);
   assert.ok(read(".github/workflows/publish-ghcr-manifest.yml").includes(copy));
 });
@@ -148,9 +148,11 @@ test("the publish job keeps its id, orders the contract and reports an accurate 
   ].map((marker) => publishJob.indexOf(marker));
   assert.ok(order[0] > 0);
   assert.deepEqual(order, [...order].sort((x, y) => x - y), "late main check, prepare, create, record, copy, advance, outcome");
-  for (const step of steps.slice(steps.findIndex((s) => s.includes("id: release")), -1)) {
-    assert.match(step, /steps\.current_main_late\.outputs\.superseded != 'true'/);
-  }
+  // Exact conditions: always() or !cancelled() here would move production after a failed record.
+  const current = "steps.current_main_late.outputs.superseded != 'true'";
+  const writing = steps.slice(steps.findIndex((s) => s.includes("id: release")), -1);
+  assert.deepEqual(writing.map((s) => s.match(/^        if: (.*)$/m)?.[1]), [current, current, current, current, `${current} && steps.release.outputs.unchanged != 'true' && steps.release.outputs.advance != 'false'`]);
+  for (const step of [writing[1], writing[2], writing[4]]) assert.match(step, /\n          MANIFEST_SHA: \$\{\{ steps\.release\.outputs\.commit \}\}\n/, step.split("\n")[0]);
 
   assert.match(steps.at(-1), /if: \$\{\{ always\(\) && !cancelled\(\) \}\}/);
   const report = (event, env) => runScript(scriptOf(steps.at(-1)), { GITHUB_EVENT_NAME: event, JOB_STATUS: "success", SUPERSEDED: "false", ADVANCE_OUTCOME: "skipped", UNCHANGED: "false", ...env });
@@ -174,7 +176,7 @@ test("production waits for a release contract recorded in Git and read back", ()
 echo "$*" >> calls
 case "$2" in
   */git/blobs) kind=blob ;; */git/trees) kind=tree ;; */git/commits) kind=commit ;; */git/refs) kind=refs ;;
-  */git/ref/release-contracts/77-2) kind=read ;; */contents/release-contract.json?ref=commit-sha) kind=content ;; *) exit 9 ;;
+  */git/ref/release-contracts/77-2) kind=read ;; */contents/release-contract.json?ref=*-sha) kind=content ;; *) exit 9 ;;
 esac
 [ "$kind" != "$FAIL" ] || exit 1
 case "$kind" in read) echo "\${REF_HOLDS:-commit-sha}" ;; content) cat "\${CONTENT:-release-contract.json}" ;; refs) ;; *) echo "$kind-sha" ;; esac
@@ -190,6 +192,8 @@ case "$kind" in read) echo "\${REF_HOLDS:-commit-sha}" ;; content) cat "\${CONTE
   };
   const [ok, calls] = record({});
   assert.ok(ok);
+  assert.match(calls, /git\/blobs -f encoding=utf-8 -F content=@release-contract\.json /, "-f would record the file name, not its content");
+  assert.match(calls, /git\/trees -f tree\[\]\[path\]=release-contract\.json .*tree\[\]\[sha\]=blob-sha/);
   assert.match(calls, /git\/commits .*tree=tree-sha -f parents\[\]=manifest-sha/);
   assert.match(calls, /git\/refs -f ref=refs\/release-contracts\/77-2 -f sha=commit-sha/);
   assert.doesNotMatch(calls, /PATCH|PUT|force/, "a recorded contract is never replaced");

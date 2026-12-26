@@ -450,10 +450,11 @@ jobs:
           cmp recorded-contract.json release-contract.json
           echo "Release contract: \`refs/$name\` (\`$commit\`)" >> "$GITHUB_STEP_SUMMARY"
 
-      # A copy, for the readers that still expect the artifact.
+      # A copy, for the readers that still expect the artifact. Neither a refusal nor a silent service may hold the release.
       - name: Copy the release contract to an artifact
         if: steps.current_main_late.outputs.superseded != 'true'
         continue-on-error: true
+        timeout-minutes: 2
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-contract-${{ github.run_id }}-${{ github.run_attempt }}
