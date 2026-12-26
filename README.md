@@ -128,6 +128,7 @@ Call it from `delivery.yml` only when publishing is enough to deploy (the NAS po
 - `scripts/release-contract.mjs`: `create` runs in the job `publish` and must not require `production` to point to the manifest yet. Its provenance check must accept the job names `Publish qualified image` (inline publisher) and `Publish qualified image / Publish qualified image` (this workflow), and the events `push` and `workflow_dispatch`.
 - `scripts/smoke-image.mjs`, `scripts/check-package-private.mjs` (optional: pass `check_private_script: ''`), and optionally `verify_build_env_script`, which reads `BUILD_ARGS`.
 - A Sentry upload during the Docker build uses the named secret `sentry_auth_token`, mounted as the `SENTRY_AUTH_TOKEN` build secret.
+- A Next.js site with Server Actions passes `server_actions_key`, mounted as the `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY` build secret. Without a fixed key every build renames the actions, and a tab opened before a release can no longer send a form. The Dockerfile reads it with `RUN --mount=type=secret,id=NEXT_SERVER_ACTIONS_ENCRYPTION_KEY,env=NEXT_SERVER_ACTIONS_ENCRYPTION_KEY,required=true`, so a missing key stops the build instead of renaming every action silently. Next.js copies the key into `.next/server/server-reference-manifest.json`: keep the image private. One key per site, never changed without a reason: `openssl rand -base64 32`.
 
 ## Reading a release contract
 

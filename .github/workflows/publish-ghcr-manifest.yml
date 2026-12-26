@@ -94,6 +94,9 @@ on:
       sentry_auth_token:
         description: "Optional token mounted as the SENTRY_AUTH_TOKEN build secret, never a build-arg"
         required: false
+      server_actions_key:
+        description: "Optional key mounted as the NEXT_SERVER_ACTIONS_ENCRYPTION_KEY build secret, never a build-arg: Next.js then keeps the name of every Server Action from one build to the next"
+        required: false
     outputs:
       status:
         description: "Outcome: published, superseded (newer main, or nothing to deploy), held, or failed"
@@ -309,7 +312,9 @@ jobs:
           build-args: |
             ${{ inputs.build_args }}
             SOURCE_COMMIT=${{ env.RELEASE_SHA }}
-          secrets: ${{ secrets.sentry_auth_token != '' && format('SENTRY_AUTH_TOKEN={0}', secrets.sentry_auth_token) || '' }}
+          secrets: |
+            ${{ secrets.sentry_auth_token != '' && format('SENTRY_AUTH_TOKEN={0}', secrets.sentry_auth_token) || '' }}
+            ${{ secrets.server_actions_key != '' && format('NEXT_SERVER_ACTIONS_ENCRYPTION_KEY={0}', secrets.server_actions_key) || '' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
