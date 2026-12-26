@@ -14,15 +14,15 @@ origin="${BASH_REMATCH[0]}"
 agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 
 purge() {
-  local answer attempt
-  for attempt in 1 2 3; do
+  local answer attempt tries="${2:-3}"
+  for ((attempt = 1; attempt <= tries; attempt++)); do
     # The token reaches curl on stdin, never on the command line.
     answer="$(printf 'header = "Authorization: Bearer %s"\n' "$CF_TOKEN" | curl -sS --max-time 30 -K - -X POST \
       -H 'Content-Type: application/json' --data "$1" \
       "https://api.cloudflare.com/client/v4/zones/$CF_ZONE/purge_cache")" || answer=""
     if jq -e '.success == true' >/dev/null 2>&1 <<<"$answer"; then return 0; fi
     echo "Attempt $attempt refused: $(jq -c .errors 2>/dev/null <<<"$answer" || echo 'no JSON answer')"
-    sleep 5
+    [ "$attempt" = "$tries" ] || sleep 5
   done
   return 1
 }
@@ -54,17 +54,17 @@ fi
 
 if [ "${1:-}" = first ]; then
   probe="probe=${GITHUB_RUN_ID:-0}-$RANDOM"
-  # Prints the URL past the cache, once per URL: a 404 read here is never stored under the address visitors use.
+  # Prints the URL past the cache: a 404 read here is never stored under the address visitors use.
   past_cache() { case "$1" in *\?*) echo "$1&$probe" ;; *) echo "$1?$probe" ;; esac; }
   # The status ends the output: a redirect has no script to check and proves nothing.
-  page="$(curl -sS --max-time 10 -A "$agent" -w '\n%{http_code}' "$(past_cache "$PAGE_URL")")" || page=""
+  page="$(curl -gsS --max-time 10 -A "$agent" -w '\n%{http_code}' "$(past_cache "$PAGE_URL")")" || page=""
   [ "$(tail -1 <<<"$page")" = 200 ] || { echo "Early purge skipped: the page does not answer 200 yet"; exit 0; }
   assets="$(grep -oE '(src|href)="/[^/"][^"]*\.(js|css)(\?[^"]*)?"' <<<"$page" | sed -E 's/^[a-z]+="//; s/"$//; s/&amp;/\&/g' | sort -u)" || assets=""
   while read -r asset; do
     [ -n "$asset" ] || continue
-    curl -fsS -o /dev/null --max-time 10 -A "$agent" "$(past_cache "$origin$asset")" || { echo "Early purge skipped: $asset does not answer yet"; exit 0; }
+    curl -gfsS -o /dev/null --max-time 10 -A "$agent" "$(past_cache "$origin$asset")" || { echo "Early purge skipped: $asset does not answer yet"; exit 0; }
   done <<<"$assets"
-  if purge '{"purge_everything":true}'; then echo "Early purge of $origin: the page and its $(grep -c . <<<"$assets" || true) scripts and styles answer"; touch "${FIRST_PURGE_DONE:-/dev/null}"
+  if purge '{"purge_everything":true}' 1; then echo "Early purge of $origin: the page and its $(grep -c . <<<"$assets" || true) scripts and styles answer"; touch "${FIRST_PURGE_DONE:-/dev/null}"
   else echo "::warning::Cloudflare refused the early purge; the full purge follows"; fi
   exit 0
 fi

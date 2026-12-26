@@ -231,17 +231,18 @@ test("the purge fails when the configuration, Cloudflare or the page contradicts
 });
 
 // The wait with the early purge: one health answer per reading, a page with one script and one style.
-const early = ({ releases = [OLD, SHA], broken = "none", page = 200, accepted = true, env = {} } = {}) => run("after-release/wait-for-release.sh", {
+const early = ({ releases = [OLD, SHA], broken = "none", page = 200, accepted = true, flaky = false, slow = false, turn = false, env = {} } = {}) => run("after-release/wait-for-release.sh", {
   stubs: {
     gh: "echo behind",
     curl: `
 url="\${!#}"
 case "$*" in
-  */api/health*) echo health >> "$CALLS"; ${health(...releases)} ;;
-  *api.cloudflare.com*) echo "purge $*" >> "$CALLS"; cat > "$STATE/stdin"; grep -q 'Bearer token-value' "$STATE/stdin" || exit 1; printf '{"success":${accepted}}' ;;
+  */api/health*) echo health >> "$CALLS"; ${turn ? health(...Array(60).fill([SHA, OLD]).flat()) : health(...releases)} ;;
+  *api.cloudflare.com*) echo "purge $*" >> "$CALLS"; cat > "$STATE/stdin"; grep -q 'Bearer token-value' "$STATE/stdin" || exit 1; ${slow ? "/bin/sleep 4;" : ""} printf '{"success":${accepted}}' ;;
   *) echo "read $url" >> "$CALLS"
      case "$url" in
        *${broken}*) exit 22 ;;
+       ${flaky ? `*b.js*) if [ ! -e "$STATE/seen" ]; then touch "$STATE/seen"; exit 22; fi ;;` : ""}
        *.js*|*.css*) ;;
        *) printf '<link href="/_next/static/a.css?dpl=1&amp;x=2"><script src="/_next/static/b.js"></script><script src="https://other.example/c.js"></script><a href="/fr">x</a>\\n${page}' ;;
      esac ;;
@@ -279,6 +280,42 @@ test("a release whose page or scripts do not answer purges nothing early, and th
   assert.equal(purges(noToken.calls), 0);
   assert.equal(purges(early({ env: { FIRST_PURGE: "false" } }).calls), 0);
   assert.equal(purges(early({ releases: [OLD], env: { WAIT_SECONDS: "2" } }).calls), 0);
+});
+
+test("the early purge is tried again until the scripts answer, and never twice once done", () => {
+  // b.js answers 404 at the first reading only
+  const { status, log, calls } = early({ flaky: true });
+  assert.equal(status, 0, log);
+  assert.match(log, /Early purge skipped/);
+  assert.equal(purges(calls), 1, calls);
+});
+
+test("two containers answering in turn: one early purge, and the failure says that the final one is missing", () => {
+  const { status, log, calls } = early({ releases: [SHA, OLD, SHA, OLD], env: { WAIT_SECONDS: "2" }, turn: true });
+  assert.equal(status, 1);
+  assert.equal(purges(calls), 1, calls);
+  assert.match(log, /only the early purge was done, the final purge was NOT/);
+});
+
+test("the time of the early purge is given back to the wait", () => {
+  const { status, log } = early({ releases: [SHA], slow: true, env: { WAIT_SECONDS: "2" } });
+  assert.equal(status, 0, log);
+});
+
+test("GitHub is not asked again at every reading when it does not answer", () => {
+  const { calls } = run("after-release/wait-for-release.sh", {
+    stubs: { curl: health(OLD), gh: `echo asked >> "$CALLS"; exit 1`, sleep: "/bin/sleep 0.2" },
+    env: { PAGE_URL: "https://example.com/fr", RELEASE_SHA: SHA, ROLLBACK: "false", WAIT_SECONDS: "3" },
+  });
+  assert.equal(calls.trim().split("\n").length, 1);
+});
+
+test("the action hands the early purge its switch and its token, and the wait reads every 3 seconds", () => {
+  const step = readFileSync(join(actions, "after-release/action.yml"), "utf8").split("- name: ").find((s) => s.startsWith("Wait until"));
+  assert.match(step, /FIRST_PURGE: \$\{\{ inputs\.purge == 'true' && inputs\.already_served != 'true' \}\}/);
+  assert.match(step, /CF_TOKEN: \$\{\{ inputs\.cloudflare_token \}\}/);
+  assert.match(step, /CF_ZONE: \$\{\{ inputs\.cloudflare_zone \}\}/);
+  assert.match(readFileSync(join(actions, "after-release/wait-for-release.sh"), "utf8"), /seen="\$live"\n {2}sleep 3\n/);
 });
 
 test("the configuration check proves the same things without purging the zone", () => {
