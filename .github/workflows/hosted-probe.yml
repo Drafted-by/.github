@@ -1,0 +1,14 @@
+name: Hosted runner probe
+
+# Tells whether GitHub accepts our hosted jobs again. Always on a GitHub machine; it does nothing else.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo "GitHub accepted this job"
