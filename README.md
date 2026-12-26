@@ -9,7 +9,7 @@ SHA-pinned composite actions and one reusable workflow shared by the private `Dr
 | `actions/start-check` | First step of `Check`. On `push` and `workflow_dispatch`, looks for proof that this exact Git tree already passed a pull request run (`tested-tree-<tree>` artifact), or that a rollback target is a qualified release. Otherwise checks out, proves that the commit is on `main`, installs pnpm, Node.js and the dependencies. | Any doubt, unknown tree or API failure answers `skip=false`: everything runs. |
 | `actions/record-tested-tree` | Last step of `Check` in a pull request. | Records the tree for 30 days. |
 | `actions/after-release` | One job after a publication: wait until the site serves the release, purge the Cloudflare zone, prove that the page is fresh, submit changed URLs to IndexNow. | Fails when the release never goes live, or when the purge is refused or without effect. When a newer release is already live, it stops waiting and purges at once; the newer release purges again in its own run. `already_served: true` skips the 30 s of confirmation for a caller whose own job has just seen the release live. `check_only` proves the token, zone, health endpoint and page without touching the cache. |
-| `.github/workflows/publish-ghcr-manifest.yml` | Two jobs. `image`: authorize → immutable GHCR image → private package check → smoke of the exact digest; it runs the repository's code and cannot move `production`. `publish`: `prepare` → release contract → `advance` `production`; it needs no Docker and has no registry access. | The first step of `image` enforces `check_result`, `main`, the `AUTO_PUBLISH` HOLD and the current `main` HEAD. Waiting publications queue in order (`queue: max`), so a late superseded run never cancels the current one. Never rebuilds on rollback. `production` never moves before the contract is uploaded. `status` is `published`, `superseded`, `held` or `failed`; a superseded dispatch ends red, because no later run would publish. After a failure use **Re-run all jobs**: `publish` refuses the authorization of an earlier attempt, so a HOLD set since then still counts. `runs_on` and `publish_on` choose the machine of each job; `publish_on` follows `runs_on` when empty. |
+| `.github/workflows/publish-ghcr-manifest.yml` | Two jobs. `image`: authorize → immutable GHCR image → private package check → smoke of the exact digest; it runs the repository's code and cannot move `production`. `publish`: `prepare` → release contract → `advance` `production`; it needs no Docker and has no registry access. | The first step of `image` enforces `check_result`, `main`, the `AUTO_PUBLISH` HOLD and the current `main` HEAD. Waiting publications queue in order (`queue: max`), so a late superseded run never cancels the current one. Never rebuilds on rollback. `production` never moves before the contract is recorded in Git, as `refs/release-contracts/<run>-<attempt>`, and read back; the artifact of the same content is only a copy, and may be missing when GitHub refuses artifacts. `status` is `published`, `superseded`, `held` or `failed`; a superseded dispatch ends red, because no later run would publish. After a failure use **Re-run all jobs**: `publish` refuses the authorization of an earlier attempt, so a HOLD set since then still counts. `runs_on` and `publish_on` choose the machine of each job; `publish_on` follows `runs_on` when empty. |
 
 Pin every reference to a **full commit SHA of `main`**, with the version in a comment. This repository has no branch protection: never use `@main`.
 
@@ -128,6 +128,17 @@ Call it from `delivery.yml` only when publishing is enough to deploy (the NAS po
 - `scripts/release-contract.mjs`: `create` runs in the job `publish` and must not require `production` to point to the manifest yet. Its provenance check must accept the job names `Publish qualified image` (inline publisher) and `Publish qualified image / Publish qualified image` (this workflow), and the events `push` and `workflow_dispatch`.
 - `scripts/smoke-image.mjs`, `scripts/check-package-private.mjs` (optional: pass `check_private_script: ''`), and optionally `verify_build_env_script`, which reads `BUILD_ARGS`.
 - A Sentry upload during the Docker build uses the named secret `sentry_auth_token`, mounted as the `SENTRY_AUTH_TOKEN` build secret.
+
+## Reading a release contract
+
+`refs/release-contracts/<run id>-<run attempt>` points to a commit that holds `release-contract.json` alone and whose only parent is the manifest commit the contract names. The ref is created once and never moved by the publisher. Clones do not fetch it:
+
+```bash
+gh api "repos/Drafted-by/<repo>/git/ref/release-contracts/<run>-<attempt>" --jq .object.sha
+gh api "repos/Drafted-by/<repo>/contents/release-contract.json?ref=<that sha>" -H 'Accept: application/vnd.github.raw+json'
+```
+
+The contract is a claim until the reader has checked the run, its jobs, the manifest and `production`, as for the artifact. Anyone who can push to the repository could write such a ref, as they could `production` itself.
 
 ## Choosing the machines
 
