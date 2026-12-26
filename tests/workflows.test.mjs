@@ -222,3 +222,14 @@ test("after-release waits, purges, then submits, from main only", () => {
   for (const step of steps.slice(1)) assert.match(step, /inputs\.check_only (!=|==) 'true'/, step.split("\n")[0]);
   assert.match(action, /restore-keys: \|\n\s+indexnow-v1__\$\{\{ inputs\.site \}\}__\n\s+indexnow-v1-\$\{\{ inputs\.site \}\}-/, "existing IndexNow state must survive the migration");
 });
+
+test("the build secrets are optional, named, and never build arguments", () => {
+  const image = readFileSync(new URL("../.github/workflows/publish-ghcr-manifest.yml", import.meta.url), "utf8");
+  for (const [secret, id] of [["sentry_auth_token", "SENTRY_AUTH_TOKEN"], ["server_actions_key", "NEXT_SERVER_ACTIONS_ENCRYPTION_KEY"]]) {
+    assert.match(image, new RegExp(`\\n      ${secret}:\\n        description: .+\\n        required: false\\n`));
+    // An absent secret leaves an empty line, which build-push-action drops: the build then runs without it.
+    assert.ok(image.includes(`\n            \${{ secrets.${secret} != '' && format('${id}={0}', secrets.${secret}) || '' }}\n`), id);
+    assert.equal(image.split(`secrets.${secret}`).length - 1, 2, `${secret} goes nowhere else`);
+  }
+  assert.match(image, /\n          secrets: \|\n            \$\{\{ secrets\.sentry_auth_token/);
+});
