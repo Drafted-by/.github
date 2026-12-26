@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # purge.sh        purges the whole Cloudflare zone, then proves that PAGE_URL is not the old copy
+# purge.sh first  purges at once when a page read past the cache and all its scripts and styles answer 200.
+#                 Anything else leaves the cache as it is and still succeeds: the full purge follows
 # purge.sh check  proves the token, the zone, the health endpoint and the page; the cache is untouched
 set -euo pipefail
 
@@ -47,6 +49,23 @@ if [ "${1:-}" = check ]; then
     exit 1
   fi
   echo "Cloudflare accepts the token; $origin serves $release; $PAGE_URL answers $status"
+  exit 0
+fi
+
+if [ "${1:-}" = first ]; then
+  probe="probe=${GITHUB_RUN_ID:-0}-$RANDOM"
+  # Prints the URL past the cache, once per URL: a 404 read here is never stored under the address visitors use.
+  past_cache() { case "$1" in *\?*) echo "$1&$probe" ;; *) echo "$1?$probe" ;; esac; }
+  # The status ends the output: a redirect has no script to check and proves nothing.
+  page="$(curl -sS --max-time 10 -A "$agent" -w '\n%{http_code}' "$(past_cache "$PAGE_URL")")" || page=""
+  [ "$(tail -1 <<<"$page")" = 200 ] || { echo "Early purge skipped: the page does not answer 200 yet"; exit 0; }
+  assets="$(grep -oE '(src|href)="/[^/"][^"]*\.(js|css)(\?[^"]*)?"' <<<"$page" | sed -E 's/^[a-z]+="//; s/"$//; s/&amp;/\&/g' | sort -u)" || assets=""
+  while read -r asset; do
+    [ -n "$asset" ] || continue
+    curl -fsS -o /dev/null --max-time 10 -A "$agent" "$(past_cache "$origin$asset")" || { echo "Early purge skipped: $asset does not answer yet"; exit 0; }
+  done <<<"$assets"
+  if purge '{"purge_everything":true}'; then echo "Early purge of $origin: the page and its $(grep -c . <<<"$assets" || true) scripts and styles answer"; touch "${FIRST_PURGE_DONE:-/dev/null}"
+  else echo "::warning::Cloudflare refused the early purge; the full purge follows"; fi
   exit 0
 fi
 

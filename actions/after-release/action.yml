@@ -1,6 +1,6 @@
 name: After release
 description: >-
-  In one job: wait until the site serves the release, purge the Cloudflare zone, prove that the page is
+  In one job: wait until the site serves the release (first purge at once), purge the Cloudflare zone, prove that the page is
   fresh, then submit the changed URLs to IndexNow.
 
 inputs:
@@ -66,6 +66,9 @@ runs:
         ROLLBACK: ${{ inputs.release != github.sha }}
         WAIT_SECONDS: ${{ inputs.wait_seconds }}
         ALREADY_SERVED: ${{ inputs.already_served }}
+        FIRST_PURGE: ${{ inputs.purge == 'true' && inputs.already_served != 'true' }}
+        CF_TOKEN: ${{ inputs.cloudflare_token }}
+        CF_ZONE: ${{ inputs.cloudflare_zone }}
       run: bash "$GITHUB_ACTION_PATH/wait-for-release.sh"
 
     - name: Purge the zone and check that the page is fresh

@@ -230,6 +230,57 @@ test("the purge fails when the configuration, Cloudflare or the page contradicts
   ]) assert.equal(purge(options, [], env).status, 1, JSON.stringify([options, env]));
 });
 
+// The wait with the early purge: one health answer per reading, a page with one script and one style.
+const early = ({ releases = [OLD, SHA], broken = "none", page = 200, accepted = true, env = {} } = {}) => run("after-release/wait-for-release.sh", {
+  stubs: {
+    gh: "echo behind",
+    curl: `
+url="\${!#}"
+case "$*" in
+  */api/health*) echo health >> "$CALLS"; ${health(...releases)} ;;
+  *api.cloudflare.com*) echo "purge $*" >> "$CALLS"; cat > "$STATE/stdin"; grep -q 'Bearer token-value' "$STATE/stdin" || exit 1; printf '{"success":${accepted}}' ;;
+  *) echo "read $url" >> "$CALLS"
+     case "$url" in
+       *${broken}*) exit 22 ;;
+       *.js*|*.css*) ;;
+       *) printf '<link href="/_next/static/a.css?dpl=1&amp;x=2"><script src="/_next/static/b.js"></script><script src="https://other.example/c.js"></script><a href="/fr">x</a>\\n${page}' ;;
+     esac ;;
+esac`,
+  },
+  env: { PAGE_URL: "https://example.com/fr", RELEASE_SHA: SHA, ROLLBACK: "false", WAIT_SECONDS: "20", FIRST_PURGE: "true", CF_TOKEN: "token-value", CF_ZONE: "zone", ...env },
+});
+const purges = (calls) => calls.split("\n").filter((line) => line.startsWith("purge")).length;
+
+test("the cache is purged once at the first reading of the release, before the wait goes on", () => {
+  const { status, log, calls } = early();
+  assert.equal(status, 0, log);
+  assert.equal(purges(calls), 1, calls);
+  const lines = calls.trim().split("\n");
+  assert.deepEqual(lines.slice(0, 2), ["health", "health"], "nothing is purged while the old release answers");
+  assert.ok(lines.findIndex((l) => l.startsWith("purge")) < lines.indexOf("health", 2), calls);
+  assert.match(calls, /read https:\/\/example\.com\/_next\/static\/a\.css\?dpl=1&x=2&probe=/);
+  assert.match(calls, /read https:\/\/example\.com\/_next\/static\/b\.js\?probe=/);
+  assert.doesNotMatch(calls, /other\.example/);
+  assert.doesNotMatch(calls + log, /token-value/);
+});
+
+test("a release whose page or scripts do not answer purges nothing early, and the wait still ends", () => {
+  for (const options of [{ page: 503 }, { page: 308 }, { broken: "b.js" }, { broken: "a.css" }]) {
+    const { status, log, calls } = early(options);
+    assert.equal(status, 0, log);
+    assert.equal(purges(calls), 0, JSON.stringify(options));
+    assert.match(log, /Early purge skipped/);
+  }
+  const refused = early({ accepted: false });
+  assert.equal(refused.status, 0, refused.log);
+  assert.match(refused.log, /::warning::Cloudflare refused the early purge/);
+  const noToken = early({ env: { CF_TOKEN: "" } });
+  assert.equal(noToken.status, 0, "the full purge is the one that reports a missing token");
+  assert.equal(purges(noToken.calls), 0);
+  assert.equal(purges(early({ env: { FIRST_PURGE: "false" } }).calls), 0);
+  assert.equal(purges(early({ releases: [OLD], env: { WAIT_SECONDS: "2" } }).calls), 0);
+});
+
 test("the configuration check proves the same things without purging the zone", () => {
   const { status, log, calls } = purge({ status: "HIT", age: "3600" }, ["check"]);
   assert.equal(status, 0, log);

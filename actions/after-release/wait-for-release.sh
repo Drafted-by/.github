@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Waits until the site serves RELEASE_SHA three times in a row, for WAIT_SECONDS at most.
 # With ALREADY_SERVED=true, one reading is enough and no old container is left to wait for.
+# With FIRST_PURGE=true, the cache is also purged as soon as the release answers: until then, cached pages ask
+# for scripts that left with the replaced container. The purge that follows the wait is still the one that counts.
 # Stops waiting, successfully, when a newer release of main went live instead: the caller then purges at
 # once, and the newer release purges again in its own run.
 set -euo pipefail
@@ -20,6 +22,11 @@ streak=0
 first=""
 compared=""
 live=""
+seen=none
+first_purge="${FIRST_PURGE:-false}"
+FIRST_PURGE_DONE="$(mktemp)"
+rm "$FIRST_PURGE_DONE"
+export FIRST_PURGE_DONE
 while [ "$SECONDS" -lt "$deadline" ]; do
   live="$(curl -fsS --max-time 10 "$health_url?probe=$GITHUB_RUN_ID-$SECONDS" 2>/dev/null | jq -r '.release // empty' 2>/dev/null)" || live=""
   [[ "$live" =~ ^[0-9a-f]{40}$ ]] || live=""
@@ -29,6 +36,9 @@ while [ "$SECONDS" -lt "$deadline" ]; do
       echo "$health_url serves $RELEASE_SHA ($needed in a row)"
       sleep "$settle"
       exit 0
+    fi
+    if [ "$first_purge" = true ] && [ ! -e "$FIRST_PURGE_DONE" ]; then
+      bash "$(dirname "$0")/purge.sh" first || echo "::warning::The early purge failed; the full purge follows"
     fi
     sleep 5
     continue
@@ -44,8 +54,9 @@ while [ "$SECONDS" -lt "$deadline" ]; do
     fi
     [ -z "$status" ] || compared="$live"
   fi
-  echo "live: ${live:-unreachable}; waiting for $RELEASE_SHA"
-  sleep 15
+  [ "$live" = "$seen" ] || echo "live: ${live:-unreachable}; waiting for $RELEASE_SHA"
+  seen="$live"
+  sleep 3
 done
 echo "::error::$health_url does not serve $RELEASE_SHA after $WAIT_SECONDS s (last: ${live:-unreachable}): the cache was NOT purged. Once it is live, run this workflow by hand."
 exit 1
