@@ -404,8 +404,8 @@ jobs:
 
       # 3-step contract ordering:
       # 1) prepare: create the manifest commit without advancing refs/heads/production
-      # 2) create + upload release-contract artifact
-      # 3) advance: atomically advance refs/heads/production only after artifact upload succeeds
+      # 2) create the release contract, record it in Git and read it back
+      # 3) advance: atomically advance refs/heads/production only after the contract is recorded
       - name: Prepare the qualified production manifest
         id: release
         if: steps.current_main_late.outputs.superseded != 'true'
@@ -426,8 +426,34 @@ jobs:
           set -euo pipefail
           node -- "$CONTRACT_SCRIPT" create --output release-contract.json
 
-      - name: Store the release contract
+      # The proof itself: a commit of its own, child of the manifest it describes, under a ref that is only ever created.
+      # Artifact storage can be full or refused; a release must not depend on it.
+      - name: Record the release contract in Git
         if: steps.current_main_late.outputs.superseded != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST_SHA: ${{ steps.release.outputs.commit }}
+        run: |
+          set -euo pipefail
+          name="release-contracts/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          git="repos/$GITHUB_REPOSITORY/git"
+          blob="$(gh api "$git/blobs" -f encoding=utf-8 -F content=@release-contract.json --jq .sha)"
+          tree="$(gh api "$git/trees" -f 'tree[][path]=release-contract.json' -f 'tree[][mode]=100644' -f 'tree[][type]=blob' -f "tree[][sha]=$blob" --jq .sha)"
+          commit="$(gh api "$git/commits" -f "message=Release contract of run $GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT" -f "tree=$tree" -f "parents[]=$MANIFEST_SHA" --jq .sha)"
+          gh api "$git/refs" -f "ref=refs/$name" -f "sha=$commit" --silent
+          recorded="$(gh api "$git/ref/$name" --jq .object.sha)"
+          if [ -z "$commit" ] || [ "$recorded" != "$commit" ]; then
+            echo "::error::refs/$name does not hold the release contract"
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/contents/release-contract.json?ref=$recorded" -H "Accept: application/vnd.github.raw+json" > recorded-contract.json
+          cmp recorded-contract.json release-contract.json
+          echo "Release contract: \`refs/$name\` (\`$commit\`)" >> "$GITHUB_STEP_SUMMARY"
+
+      # A copy, for the readers that still expect the artifact.
+      - name: Copy the release contract to an artifact
+        if: steps.current_main_late.outputs.superseded != 'true'
+        continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-contract-${{ github.run_id }}-${{ github.run_attempt }}

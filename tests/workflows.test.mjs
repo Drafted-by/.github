@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -62,7 +62,10 @@ test("every job has a timeout, and no step hides a failure", () => {
     assert.ok(jobs.length > 0, file);
     assert.equal((content.match(/^    timeout-minutes: \d+$/gm) ?? []).length, jobs.length, `${file}: a job has no timeout`);
   }
-  for (const file of files) assert.doesNotMatch(read(file), /continue-on-error/, file);
+  // One exception: the copy of the release contract, already recorded in Git by the step before.
+  const copy = "      - name: Copy the release contract to an artifact\n        if: steps.current_main_late.outputs.superseded != 'true'\n        continue-on-error: true\n        uses: actions/upload-artifact@";
+  for (const file of files) assert.doesNotMatch(read(file).replace(copy, ""), /continue-on-error/, file);
+  assert.ok(read(".github/workflows/publish-ghcr-manifest.yml").includes(copy));
 });
 
 const stepsOf = (job) => job.slice(job.indexOf("    steps:")).split(/^      - /m).slice(1);
@@ -138,12 +141,13 @@ test("the publish job keeps its id, orders the contract and reports an accurate 
     "id: current_main_late",
     'node -- "$MANIFEST_SCRIPT" prepare',
     'node -- "$CONTRACT_SCRIPT" create --output release-contract.json',
-    "name: Store the release contract",
+    "name: Record the release contract in Git",
+    "name: Copy the release contract to an artifact",
     'node -- "$MANIFEST_SCRIPT" advance',
     "id: outcome",
   ].map((marker) => publishJob.indexOf(marker));
   assert.ok(order[0] > 0);
-  assert.deepEqual(order, [...order].sort((x, y) => x - y), "late main check, prepare, create, upload, advance, outcome");
+  assert.deepEqual(order, [...order].sort((x, y) => x - y), "late main check, prepare, create, record, copy, advance, outcome");
   for (const step of steps.slice(steps.findIndex((s) => s.includes("id: release")), -1)) {
     assert.match(step, /steps\.current_main_late\.outputs\.superseded != 'true'/);
   }
@@ -156,6 +160,42 @@ test("the publish job keeps its id, orders the contract and reports an accurate 
   assert.deepEqual(report("workflow_dispatch", { UNCHANGED: "true" }), [0, "status=published"]);
   assert.deepEqual(report("push", {}), [0, "status=failed"]);
   assert.deepEqual(report("push", { JOB_STATUS: "failure", ADVANCE_OUTCOME: "success" }), [0, "status=failed"], "a failed job is never reported as published");
+});
+
+test("production waits for a release contract recorded in Git and read back", () => {
+  const step = stepsOf(publishJob).find((s) => s.startsWith("name: Record the release contract in Git"));
+  assert.doesNotMatch(step, /continue-on-error|always\(\)/);
+  // A fake GitHub: answers each call, or fails the one named in FAIL.
+  const record = (env) => {
+    const dir = mkdtempSync(join(tmpdir(), "contract-"));
+    try {
+      writeFileSync(join(dir, "release-contract.json"), '{"schema_version":1}\n');
+      writeFileSync(join(dir, "gh"), `#!/usr/bin/env bash
+echo "$*" >> calls
+case "$2" in
+  */git/blobs) kind=blob ;; */git/trees) kind=tree ;; */git/commits) kind=commit ;; */git/refs) kind=refs ;;
+  */git/ref/release-contracts/77-2) kind=read ;; */contents/release-contract.json?ref=commit-sha) kind=content ;; *) exit 9 ;;
+esac
+[ "$kind" != "$FAIL" ] || exit 1
+case "$kind" in read) echo "\${REF_HOLDS:-commit-sha}" ;; content) cat "\${CONTENT:-release-contract.json}" ;; refs) ;; *) echo "$kind-sha" ;; esac
+`, { mode: 0o755 });
+      const run = spawnSync("bash", ["-c", scriptOf(step)], {
+        cwd: dir, encoding: "utf8",
+        env: { PATH: `${dir}:${process.env.PATH}`, GITHUB_REPOSITORY: "Drafted-by/site", GITHUB_RUN_ID: "77", GITHUB_RUN_ATTEMPT: "2", GITHUB_STEP_SUMMARY: join(dir, "summary"), MANIFEST_SHA: "manifest-sha", FAIL: "", ...env },
+      });
+      return [run.status === 0, readFileSync(join(dir, "calls"), "utf8")];
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  const [ok, calls] = record({});
+  assert.ok(ok);
+  assert.match(calls, /git\/commits .*tree=tree-sha -f parents\[\]=manifest-sha/);
+  assert.match(calls, /git\/refs -f ref=refs\/release-contracts\/77-2 -f sha=commit-sha/);
+  assert.doesNotMatch(calls, /PATCH|PUT|force/, "a recorded contract is never replaced");
+  for (const FAIL of ["blob", "tree", "commit", "refs", "read", "content"]) assert.equal(record({ FAIL })[0], false, FAIL);
+  assert.equal(record({ REF_HOLDS: "other-sha" })[0], false, "another contract under the same name");
+  assert.equal(record({ CONTENT: "gh" })[0], false, "different content");
 });
 
 test("start-check skips on a lookup answer only, and prepares nothing after a skip", () => {
