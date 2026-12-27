@@ -213,9 +213,9 @@ test("start-check skips on a lookup answer only, and prepares nothing after a sk
 });
 
 test("start-check saves the pnpm store only when somebody installs", () => {
-  const [, first, second] = read("actions/start-check/action.yml").match(/ cache: \$\{\{ \((inputs\.\w+) \|\| (inputs\.\w+)\) == 'true' && 'pnpm' \|\| '' \}\}\n/);
-  assert.deepEqual([first, second], ["inputs.cache", "inputs.install"]);
-  assert.match(read("actions/start-check/action.yml"), /\n {2}cache:\n[^]*?\n {4}default: ''\n/);
+  const action = read("actions/start-check/action.yml");
+  assert.match(action, / cache: \$\{\{ \(inputs\.cache \|\| inputs\.install\) == 'true' && 'pnpm' \|\| '' \}\}\n/);
+  assert.match(action, /\n {2}cache:\n[^]*?\n {4}default: ''\n/);
 });
 
 test("after-release waits, purges, then submits, from main only", () => {
