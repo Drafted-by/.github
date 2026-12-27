@@ -25,6 +25,12 @@ inputs:
   install:
     description: Run pnpm install --frozen-lockfile
     default: 'true'
+  cache:
+    description: >-
+      Restore and save the pnpm store. Empty follows install: without an install there is no store to save, and
+      setup-node then fails the job when no cache exists for the lockfile. Set 'true' in a job that always runs its
+      own pnpm install after this action.
+    default: ''
   node_version:
     description: Node.js version
     default: 24.22.3
@@ -76,7 +82,7 @@ runs:
       if: inputs.setup == 'true' && steps.lookup.outputs.skip != 'true'
       with:
         node-version: ${{ inputs.node_version }}
-        cache: pnpm
+        cache: ${{ (inputs.cache || inputs.install) == 'true' && 'pnpm' || '' }}
 
     - name: Install dependencies
       if: inputs.setup == 'true' && inputs.install == 'true' && steps.lookup.outputs.skip != 'true'
