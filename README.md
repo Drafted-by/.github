@@ -80,6 +80,8 @@ Write every guard as `skip != 'true'`, never as `skip == 'false'`: a missing out
 
 A suite split into shards keeps its jobs: a `reuse` job (`if: github.event_name != 'pull_request'`, `setup: 'false'`) takes the decision, each shard calls `start-check` with `lookup: 'false'`, and `Check` aggregates them (see `Drafted-by/fixou`).
 
+A job that needs the source but no dependency sets `install: 'false'`: the pnpm store is then neither restored nor saved. When the job runs its own `pnpm install` later, add `cache: 'true'`.
+
 `.github/workflows/after-release.yml` replaces `indexnow.yml` and `purge-cloudflare.yml`:
 
 ```yaml

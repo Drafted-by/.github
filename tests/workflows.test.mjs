@@ -212,6 +212,12 @@ test("start-check skips on a lookup answer only, and prepares nothing after a sk
   assert.match(action, /\n  skip:\n.*\n    value: \$\{\{ steps\.lookup\.outputs\.skip == 'true' \}\}\n/, "only a tree or a release that was tested may skip the suite");
 });
 
+test("start-check saves the pnpm store only when somebody installs", () => {
+  const [, first, second] = read("actions/start-check/action.yml").match(/ cache: \$\{\{ \((inputs\.\w+) \|\| (inputs\.\w+)\) == 'true' && 'pnpm' \|\| '' \}\}\n/);
+  assert.deepEqual([first, second], ["inputs.cache", "inputs.install"]);
+  assert.match(read("actions/start-check/action.yml"), /\n {2}cache:\n[^]*?\n {4}default: ''\n/);
+});
+
 test("after-release waits, purges, then submits, from main only", () => {
   const action = read("actions/after-release/action.yml");
   const steps = action.slice(action.indexOf("  steps:")).split(/^    - /m).slice(1);
