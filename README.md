@@ -2,7 +2,7 @@
 
 SHA-pinned composite actions and one reusable workflow shared by the private `Drafted-by/*` repositories.
 
-> This repository is private. `Settings → Actions → General → Access` must stay on **Accessible from repositories in the Drafted-by organization** (`actions/permissions/access` = `organization`), or callers fail to resolve these references.
+> This repository is public since 29 December 2026: GitHub shows `profile/README.md` on the organisation page only when it is. Commit nothing internal here. Run logs, issues and pull requests are public too.
 
 | Piece | Purpose | Guarantees |
 | --- | --- | --- |
