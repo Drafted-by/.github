@@ -36,6 +36,6 @@ A small remote software studio, founded in 2025. We build and run seventeen prod
 - **[forever.recipes](https://forever.recipes)**: Family recipes in one online binder
 - **[ajacc.io](https://ajacc.io)**: The city of Ajaccio in 3D, from IGN maps and lidar
 
-Most of our code is private. [ChessDesk for iOS](https://github.com/Drafted-by/chessdesk-ios) is open, and still in development.
+Most of our code is private. [ChessDesk for iOS](https://github.com/Drafted-by/chessdesk-ios) is open, and it is on the [App Store](https://apps.apple.com/app/id6840222524).
 
 [draftedby.com](https://draftedby.com) · [How we work](https://draftedby.com/colophon) · [Contact](https://draftedby.com/contact)
